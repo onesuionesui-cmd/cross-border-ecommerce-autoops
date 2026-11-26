@@ -13,8 +13,9 @@ import tkinter as tk
 import traceback
 from tkinter import filedialog, messagebox, ttk
 
-from opsboard.core import analytics, automation, db, sync
+from opsboard.core import alerts, analytics, automation, db, sync
 from opsboard.ui import theme as C
+from opsboard.ui.cost_dialog import CostDialog
 from opsboard.ui.widgets import (BarChart, KpiCard, LineChart, Table,
                                  fmt_int, fmt_money, fmt_pct)
 
@@ -35,6 +36,8 @@ MODE_LABEL = {"auto": "自动", "manual": "手动", "off": "关闭"}
 
 class OpsApp(tk.Tk):
     CAT_RANGES = {"近 7 天": 7, "近 30 天": 30, "近 90 天": 90}
+    REFRESH_CHOICES = {"关闭": 0, "30 秒": 30, "60 秒": 60, "5 分钟": 300, "15 分钟": 900}
+    SECRET_KEYS = {"ozon.api_key", "wb.token"}
 
     def __init__(self, db_path, start_scheduler: bool = True, selftest: bool = False,
                  initial_tab: str = ""):
@@ -68,6 +71,8 @@ class OpsApp(tk.Tk):
 
         self.after(400, self.refresh_all)
         self.after(900, self._poll_queue)
+        self._refresh_job = None
+        self._schedule_auto_refresh()
         self.lift()
         self.attributes("-topmost", True)
         self.after(900, lambda: self.attributes("-topmost", False))
@@ -178,6 +183,8 @@ class OpsApp(tk.Tk):
         tk.Frame(bar, bg=C.BORDER, height=1).pack(fill="x", side="top")
         tk.Label(bar, textvariable=self.status_var, bg=C.CARD, fg=C.MUTED,
                  font=C.font(9), anchor="w").pack(side="left", padx=14)
+        self.lbl_refresh = tk.Label(bar, text="", bg=C.CARD, fg=C.MUTED, font=C.font(8))
+        self.lbl_refresh.pack(side="right", padx=(0, 10))
         self.lbl_scan = tk.Label(bar, text="", bg=C.CARD, fg=C.MUTED, font=C.font(8))
         self.lbl_scan.pack(side="right", padx=14)
 
@@ -342,6 +349,10 @@ class OpsApp(tk.Tk):
 
     def _refresh_categories(self) -> None:
         days = self._cat_days()
+        prev = self.tbl_cat.selected_id()
+        prev_name = ""
+        if prev and prev.isdigit() and int(prev) < len(self._cat_rows):
+            prev_name = self._cat_rows[int(prev)]["cat"]
         cats = analytics.categories(self.con, days)
         self._cat_rows = cats
         total = sum(c["gmv"] for c in cats)
@@ -371,8 +382,9 @@ class OpsApp(tk.Tk):
         self.tbl_cat.set_rows(rows, row_id_key="_idx")
 
         if cats:
-            self.tbl_cat.tree.selection_set("0")
-            self._show_category(cats[0])
+            keep_idx = next((i for i, c in enumerate(cats) if c["cat"] == prev_name), 0)
+            self.tbl_cat.tree.selection_set(str(keep_idx))
+            self._show_category(cats[keep_idx])
         else:
             self.tbl_cat_sku.set_rows([])
             self.chart_cat_line.set_data([])
@@ -467,11 +479,12 @@ class OpsApp(tk.Tk):
         tk.Label(bar, text="全部 SKU（状态按库存与毛利自动标记）", bg=C.BG, fg=C.MUTED,
                  font=C.font(9)).pack(side="left")
         self.var_prod_search = tk.StringVar()
-        search = ttk.Entry(bar, textvariable=self.var_prod_search, width=24)
-        search.pack(side="left", padx=(14, 6))
-        search.bind("<KeyRelease>", lambda _e: self._refresh_products())
         tk.Label(bar, text="搜索 SKU / 名称", bg=C.BG, fg=C.MUTED,
-                 font=C.font(8)).pack(side="left")
+                 font=C.font(8)).pack(side="left", padx=(14, 6))
+        search = ttk.Entry(bar, textvariable=self.var_prod_search, width=24)
+        search.pack(side="left")
+        search.bind("<KeyRelease>", lambda _e: self._refresh_products())
+        ttk.Button(bar, text="成本档案", command=self._open_costs).pack(side="left", padx=(10, 0))
         self.var_prod_filter = tk.StringVar(value="全部")
         cb = ttk.Combobox(bar, textvariable=self.var_prod_filter, width=10, state="readonly",
                           values=["全部", "断货风险", "低毛利", "滞销", "正常"])
@@ -482,11 +495,12 @@ class OpsApp(tk.Tk):
         _, body = self._panel(parent, "商品明细")
         body.master.grid(row=1, column=0, sticky="nsew")
         self.tbl_products = Table(body, [
-            ("sku", "SKU", 92, "w"), ("title", "商品", 260, "w"),
-            ("platform", "平台", 92, "w"), ("price", "售价", 84, "e"),
-            ("cost", "成本", 78, "e"), ("margin", "毛利率", 78, "e"),
-            ("stock", "库存", 64, "e"), ("cover", "可售天数", 76, "e"),
-            ("units30", "30 天销量", 84, "e"), ("flag", "标记", 84, "w"),
+            ("sku", "SKU", 92, "w"), ("title", "商品", 236, "w"),
+            ("platform", "平台", 88, "w"), ("price", "售价", 78, "e"),
+            ("cost", "成本", 72, "e"), ("commission", "佣金", 58, "e"),
+            ("logistics", "物流", 58, "e"), ("margin", "毛利率", 72, "e"),
+            ("stock", "库存", 58, "e"), ("cover", "可售天数", 70, "e"),
+            ("units30", "30 天销量", 78, "e"), ("flag", "标记", 82, "w"),
         ], height=14)
         self.tbl_products.pack(fill="both", expand=True)
 
@@ -648,7 +662,9 @@ class OpsApp(tk.Tk):
         def field(master, row, label, key, show=None, hint=""):
             tk.Label(master, text=label, bg=C.BG, fg=C.TEXT, font=C.font(9)).grid(
                 row=row, column=0, sticky="w", pady=(6, 0))
-            var = tk.StringVar(value=db.get_setting(self.con, key, ""))
+            current = (db.get_secret(self.con, key) if key in self.SECRET_KEYS
+                       else db.get_setting(self.con, key, ""))
+            var = tk.StringVar(value=current)
             self.set_vars[key] = var
             entry = ttk.Entry(master, textvariable=var, width=34, show=show or "")
             entry.grid(row=row, column=1, sticky="w", pady=(6, 0))
@@ -677,8 +693,10 @@ class OpsApp(tk.Tk):
         ttk.Button(btn_row, text="测试 Ozon", command=lambda: self._test("ozon")).pack(side="left")
         ttk.Button(btn_row, text="测试 WB", command=lambda: self._test("wb")).pack(side="left", padx=6)
 
-        tk.Label(left, text="凭证只存本机 SQLite，不外发、不入库。", bg=C.BG, fg=C.MUTED,
-                 font=C.font(8)).grid(row=10, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        tk.Label(left, text="凭证用 Windows DPAPI 加密后存本机，绑定当前账户；\n"
+                             "换机器或换账户需重新填一次。", bg=C.BG, fg=C.MUTED,
+                 font=C.font(8), justify="left").grid(
+            row=10, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
         self.var_auto = tk.BooleanVar(value=db.get_setting(self.con, "auto.enabled", "1") == "1")
         ttk.Checkbutton(right, text="启用自动执行（关闭后只扫描不执行）",
@@ -687,13 +705,63 @@ class OpsApp(tk.Tk):
         field(right, 3, "单次扫描最多执行", "auto.max_per_scan")
         field(right, 5, "单次调价上限", "auto.max_price_delta", hint="0.15 表示单次最多涨/降 15%")
 
+        refresh_sec = int(db.get_setting(self.con, "ui.refresh", "0") or 0)
+        refresh_label = next((k for k, v in self.REFRESH_CHOICES.items() if v == refresh_sec), "关闭")
+        self.var_refresh = tk.StringVar(value=refresh_label)
+        tk.Label(right, text="界面自动刷新", bg=C.BG, fg=C.TEXT, font=C.font(9)).grid(
+            row=7, column=0, sticky="w", pady=(6, 0))
+        ttk.Combobox(right, textvariable=self.var_refresh, width=10, state="readonly",
+                     values=list(self.REFRESH_CHOICES)).grid(row=7, column=1, sticky="w",
+                                                             pady=(6, 0))
+
+        self.var_commission = tk.StringVar(
+            value=f"{float(db.get_setting(self.con, 'finance.commission', '0.15') or 0.15) * 100:.1f}")
+        tk.Label(right, text="默认佣金（%）", bg=C.BG, fg=C.TEXT, font=C.font(9)).grid(
+            row=9, column=0, sticky="w", pady=(6, 0))
+        ttk.Entry(right, textvariable=self.var_commission, width=12).grid(
+            row=9, column=1, sticky="w", pady=(6, 0))
+        tk.Label(right, text="没有成本档案的 SKU 用这个默认值", bg=C.BG, fg=C.MUTED,
+                 font=C.font(8)).grid(row=10, column=1, sticky="w")
+
+        self.var_logistics = tk.StringVar(
+            value=db.get_setting(self.con, "finance.logistics", "0") or "0")
+        tk.Label(right, text="默认物流（₽/单）", bg=C.BG, fg=C.TEXT, font=C.font(9)).grid(
+            row=11, column=0, sticky="w", pady=(6, 0))
+        ttk.Entry(right, textvariable=self.var_logistics, width=12).grid(
+            row=11, column=1, sticky="w", pady=(6, 0))
+
         tk.Label(right, text="护栏兜底：价格调整被限制在区间内；\n"
                              "每日执行上限 200 条；每条动作都能撤销。",
                  bg=C.BG, fg=C.MUTED, font=C.font(8), justify="left").grid(
-            row=7, column=0, columnspan=2, sticky="w", pady=(10, 0))
+            row=13, column=0, columnspan=2, sticky="w", pady=(10, 0))
+
+        alert_box = tk.LabelFrame(inner, text="告警通知", bg=C.BG, fg=C.TEXT,
+                                  font=C.font(10, True), padx=12, pady=10)
+        alert_box.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+
+        self.var_alert = tk.BooleanVar(
+            value=db.get_setting(self.con, "alert.enabled", "0") == "1")
+        ttk.Checkbutton(alert_box, text="自动执行后推送摘要（只发规则、SKU、结果，不发凭证与订单明细）",
+                        variable=self.var_alert).grid(row=0, column=0, columnspan=3, sticky="w")
+        tk.Label(alert_box, text="Webhook", bg=C.BG, fg=C.TEXT, font=C.font(9)).grid(
+            row=1, column=0, sticky="w", pady=(6, 0))
+        self.var_webhook = tk.StringVar(value=db.get_setting(self.con, "alert.webhook", ""))
+        ttk.Entry(alert_box, textvariable=self.var_webhook, width=64).grid(
+            row=1, column=1, sticky="w", padx=(8, 0), pady=(6, 0))
+        tk.Label(alert_box, text="飞书群机器人地址，或任意接受 JSON 的 webhook", bg=C.BG,
+                 fg=C.MUTED, font=C.font(8)).grid(row=2, column=1, sticky="w")
+
+        tk.Label(alert_box, text="最小间隔（秒）", bg=C.BG, fg=C.TEXT, font=C.font(9)).grid(
+            row=3, column=0, sticky="w", pady=(6, 0))
+        self.var_alert_gap = tk.StringVar(
+            value=db.get_setting(self.con, "alert.min_interval", "900") or "900")
+        ttk.Entry(alert_box, textvariable=self.var_alert_gap, width=12).grid(
+            row=3, column=1, sticky="w", padx=(8, 0), pady=(6, 0))
+        ttk.Button(alert_box, text="发送测试消息",
+                   command=self._test_alert).grid(row=1, column=2, padx=(10, 0))
 
         save_row = tk.Frame(inner, bg=C.BG)
-        save_row.grid(row=1, column=0, columnspan=2, sticky="w", pady=6)
+        save_row.grid(row=2, column=0, columnspan=2, sticky="w", pady=6)
         ttk.Button(save_row, text="保存设置", style="Accent.TButton",
                    command=self._save_settings).pack(side="left")
         tk.Label(save_row, text="CSV 平台", bg=C.BG, fg=C.MUTED,
@@ -706,7 +774,7 @@ class OpsApp(tk.Tk):
         ttk.Button(save_row, text="重置演示数据", command=self._reset_demo).pack(side="left", padx=8)
 
         tk.Label(inner, text=f"数据库：{self.db_path}", bg=C.BG, fg=C.MUTED,
-                 font=C.font(8)).grid(row=2, column=0, columnspan=2, sticky="w")
+                 font=C.font(8)).grid(row=3, column=0, columnspan=2, sticky="w")
 
     # ---------------------------------------------------------- 刷新
 
@@ -721,6 +789,28 @@ class OpsApp(tk.Tk):
             self._refresh_header()
         except Exception as exc:  # noqa: BLE001 - 刷新失败不应炸窗口
             self.status_var.set(f"刷新失败：{exc}")
+
+    def _schedule_auto_refresh(self) -> None:
+        if self._refresh_job:
+            try:
+                self.after_cancel(self._refresh_job)
+            except tk.TclError:
+                pass
+            self._refresh_job = None
+        if self.selftest:
+            return
+        try:
+            seconds = int(db.get_setting(self.con, "ui.refresh", "0") or 0)
+        except ValueError:
+            seconds = 0
+        if seconds > 0:
+            self._refresh_job = self.after(seconds * 1000, self._auto_refresh)
+
+    def _auto_refresh(self) -> None:
+        self._refresh_job = None
+        if not self.busy:
+            self.refresh_all()
+        self._schedule_auto_refresh()
 
     def _refresh_header(self) -> None:
         mode = db.get_setting(self.con, "data.mode", "demo")
@@ -737,6 +827,12 @@ class OpsApp(tk.Tk):
             self.chip_auto.configure(text="自动执行 已暂停", bg="#fff1f0", fg=C.RED)
             self.btn_auto.configure(text="恢复自动执行")
         self.lbl_scan.configure(text="最后扫描：" + (db.get_setting(self.con, "last.scan") or "—"))
+        try:
+            seconds = int(db.get_setting(self.con, "ui.refresh", "0") or 0)
+        except ValueError:
+            seconds = 0
+        self.lbl_refresh.configure(
+            text=f"自动刷新 {seconds} 秒" if seconds else "自动刷新 关闭")
 
     def _refresh_overview(self) -> None:
         con = self.con
@@ -786,12 +882,17 @@ class OpsApp(tk.Tk):
             metrics = [m for m in metrics if m["flag"] == flt]
         self.tbl_products.set_rows([{
             "sku": m["sku"], "title": m["title"], "platform": m["platform"],
-            "price": fmt_int(m["price"]), "cost": fmt_int(m["cost"]),
+            "price": fmt_int(m["price"]), "cost": fmt_int(m["unit_cost"]),
+            "commission": fmt_pct(m["commission_rate"]),
+            "logistics": fmt_int(m["logistics_cost"]),
             "margin": fmt_pct(m["margin"]), "stock": fmt_int(m["stock"]),
             "cover": f"{m['cover']:.0f}" if m["cover"] is not None else "—",
             "units30": fmt_int(m["units30"]), "flag": m["flag"],
             "_tag": "risk" if m["flag"] == "断货风险" else ("warn" if m["flag"] != "正常" else ""),
         } for m in metrics])
+
+    def _open_costs(self) -> None:
+        CostDialog(self, self)
 
     def _refresh_orders(self) -> None:
         stats = analytics.order_stats(self.con)
@@ -953,17 +1054,60 @@ class OpsApp(tk.Tk):
 
     def _save_settings(self) -> None:
         for key, var in self.set_vars.items():
-            db.set_setting(self.con, key, var.get().strip())
+            if key in self.SECRET_KEYS:
+                db.set_secret(self.con, key, var.get())
+            else:
+                db.set_setting(self.con, key, var.get().strip())
         db.set_setting(self.con, "data.mode", self.var_mode.get())
         db.set_setting(self.con, "auto.enabled", "1" if self.var_auto.get() else "0")
+        db.set_setting(self.con, "ui.refresh",
+                       str(self.REFRESH_CHOICES.get(self.var_refresh.get(), 0)))
+        try:
+            commission = float(self.var_commission.get().strip() or "15")
+            if commission > 1:
+                commission /= 100
+            if not 0 <= commission < 1:
+                raise ValueError
+            db.set_setting(self.con, "finance.commission", f"{commission:.4f}")
+        except ValueError:
+            self.status_var.set("默认佣金不合法，未保存该项")
+        try:
+            db.set_setting(self.con, "finance.logistics", f"{float(self.var_logistics.get().strip() or '0'):.2f}")
+        except ValueError:
+            self.status_var.set("默认物流不合法，未保存该项")
+        db.set_setting(self.con, "alert.enabled", "1" if self.var_alert.get() else "0")
+        db.set_setting(self.con, "alert.webhook", self.var_webhook.get().strip())
+        try:
+            gap = max(60, int(self.var_alert_gap.get().strip() or "900"))
+            db.set_setting(self.con, "alert.min_interval", str(gap))
+        except ValueError:
+            pass
         self.con.commit()
         db.add_audit(self.con, "user", "settings.save", "-", "设置已更新")
         if self.var_auto.get():
             self.scheduler.start()
         else:
             self.scheduler.stop()
+        self._schedule_auto_refresh()
         self._refresh_header()
         self.status_var.set("设置已保存")
+
+    def _test_alert(self) -> None:
+        self._save_settings()
+        self.status_var.set("正在发送测试消息…")
+
+        def worker():
+            con = db.connect()
+            try:
+                res = alerts.send(con, f"OpsBoard 测试消息 · {db.now()}", force=True)
+            except Exception as exc:  # noqa: BLE001
+                self.queue.put({"alert_test": {"ok": False, "detail": str(exc)}})
+                return
+            finally:
+                con.close()
+            self.queue.put({"alert_test": res})
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _test(self, which: str) -> None:
         self._save_settings()
@@ -974,12 +1118,12 @@ class OpsApp(tk.Tk):
             try:
                 if which == "ozon":
                     from opsboard.connectors.ozon import OzonClient
-                    client = OzonClient(db.get_setting(con, "ozon.client_id"),
-                                        db.get_setting(con, "ozon.api_key"),
+                    client = OzonClient(db.get_secret(con, "ozon.client_id"),
+                                        db.get_secret(con, "ozon.api_key"),
                                         db.get_setting(con, "ozon.warehouse_id"))
                 else:
                     from opsboard.connectors.wb import WBClient
-                    client = WBClient(db.get_setting(con, "wb.token"))
+                    client = WBClient(db.get_secret(con, "wb.token"))
                 text = client.ping()
             except Exception as exc:  # noqa: BLE001
                 self.queue.put({"test_error": str(exc)})
@@ -1116,6 +1260,15 @@ class OpsApp(tk.Tk):
         if "sync_error" in event:
             self.status_var.set("同步失败")
             messagebox.showerror("同步失败", event["sync_error"])
+            return
+        if "alert_test" in event:
+            res = event["alert_test"]
+            if res.get("ok"):
+                self.status_var.set("告警测试已发送")
+                messagebox.showinfo("告警测试", "已发送，去群里看一下。")
+            else:
+                self.status_var.set("告警测试失败")
+                messagebox.showerror("告警测试", res.get("detail", "未知错误"))
 
     def report_callback_exception(self, exc, val, tb) -> None:
         """界面回调里的异常不能只打到 stdout（pythonw 下没有控制台）。"""
@@ -1130,6 +1283,11 @@ class OpsApp(tk.Tk):
             pass
 
     def _on_close(self) -> None:
+        try:
+            if self._refresh_job:
+                self.after_cancel(self._refresh_job)
+        except Exception:  # noqa: BLE001
+            pass
         try:
             db.set_setting(self.con, "ui.geometry", self.geometry())
             self.con.commit()

@@ -6,8 +6,18 @@ from __future__ import annotations
 import datetime as dt
 import sqlite3
 
+from opsboard.core import db
+
 MARGIN_FLOOR = 0.10
 SLOW_DAYS = 30
+
+
+def _finance(con: sqlite3.Connection) -> tuple[dict, float, float]:
+    """成本档案 + 全局默认佣金 / 物流。档案优先，缺省回落到商品档案成本。"""
+    profiles = db.costs_map(con)
+    commission = float(db.get_setting(con, "finance.commission", "0.15") or 0.15)
+    logistics = float(db.get_setting(con, "finance.logistics", "0") or 0)
+    return profiles, commission, logistics
 
 
 def _cutoff(days: int) -> str:
@@ -25,8 +35,10 @@ def overview(con: sqlite3.Connection) -> dict:
         "WHERE created_at >= ? AND status NOT IN ('refunded','cancelled')", (cut30,)).fetchone()
 
     profit_row = con.execute(
-        "SELECT COALESCE(SUM(o.price*o.qty - o.commission - o.logistics - p.cost*o.qty),0) profit "
+        "SELECT COALESCE(SUM(o.price*o.qty - o.commission - o.logistics "
+        "  - COALESCE(c.unit_cost, p.cost)*o.qty),0) profit "
         "FROM orders o JOIN products p ON p.sku = o.sku "
+        "LEFT JOIN costs c ON c.sku = o.sku "
         "WHERE o.created_at >= ? AND o.status NOT IN ('refunded','cancelled')", (cut30,)).fetchone()
 
     ad_row = con.execute(
@@ -34,7 +46,9 @@ def overview(con: sqlite3.Connection) -> dict:
         "FROM ads WHERE date >= ? AND paused=0", (cut14,)).fetchone()
 
     stock_row = con.execute(
-        "SELECT COALESCE(SUM(stock*cost),0) value, COALESCE(SUM(stock),0) units FROM products").fetchone()
+        "SELECT COALESCE(SUM(p.stock*COALESCE(c.unit_cost, p.cost)),0) value, "
+        "COALESCE(SUM(p.stock),0) units FROM products p "
+        "LEFT JOIN costs c ON c.sku = p.sku").fetchone()
 
     gmv = float(gmv_row["gmv"])
     profit = float(profit_row["profit"])
@@ -70,8 +84,13 @@ def overview(con: sqlite3.Connection) -> dict:
 
 
 def product_metrics(con: sqlite3.Connection) -> list:
-    """每个 SKU 的销量、可售天数、毛利与状态标记。"""
+    """每个 SKU 的销量、可售天数、毛利与状态标记。
+
+    毛利优先用成本档案（成本 / 佣金 / 物流），没有档案才回落到商品表成本 +
+    全局默认佣金，避免"没填档案的 SKU 算出虚高毛利"。
+    """
     cut30 = _cutoff(SLOW_DAYS)
+    profiles, def_commission, def_logistics = _finance(con)
     rows = [dict(r) for r in con.execute("SELECT * FROM products ORDER BY platform, sku")]
     sold = {r["sku"]: r for r in con.execute(
         "SELECT sku, COALESCE(SUM(qty),0) units, COALESCE(SUM(price*qty),0) revenue "
@@ -85,7 +104,19 @@ def product_metrics(con: sqlite3.Connection) -> list:
         revenue = float(s["revenue"]) if s else 0.0
         daily = units / 30.0 if units else 0.0
         cover = (row["stock"] / daily) if daily > 0 else None
-        unit_profit = row["price"] * 0.85 - row["cost"]      # 扣 15% 平台佣金，未计物流
+
+        p = profiles.get(row["sku"], {})
+        unit_cost = p.get("unit_cost")
+        if unit_cost is None:
+            unit_cost = float(row["cost"])
+        commission = p.get("commission")
+        if commission is None:
+            commission = def_commission
+        logistics = p.get("logistics")
+        if logistics is None:
+            logistics = def_logistics
+
+        unit_profit = row["price"] * (1 - commission) - float(logistics) - float(unit_cost)
         margin = unit_profit / row["price"] if row["price"] else 0.0
 
         if cover is not None and cover < row["lead_time"] + 5:
@@ -103,9 +134,13 @@ def product_metrics(con: sqlite3.Connection) -> list:
             "revenue30": revenue,
             "daily": daily,
             "cover": cover,
+            "unit_cost": float(unit_cost),
+            "commission_rate": float(commission),
+            "logistics_cost": float(logistics),
             "unit_profit": unit_profit,
             "margin": margin,
             "flag": flag,
+            "has_profile": bool(p),
         })
     return result
 
@@ -200,8 +235,10 @@ def category_detail(con: sqlite3.Connection, cat: str, days: int = 30) -> dict:
         "SELECT o.sku, COALESCE(MAX(p.title), o.sku) title, "
         "SUM(o.price*o.qty) gmv, SUM(o.qty) units, COUNT(*) orders, "
         "SUM(CASE WHEN p.cost IS NOT NULL THEN "
-        "    o.price*o.qty - o.commission - o.logistics - p.cost*o.qty END) profit "
+        "    o.price*o.qty - o.commission - o.logistics "
+        "    - COALESCE(c.unit_cost, p.cost)*o.qty END) profit "
         "FROM orders o LEFT JOIN products p ON p.sku=o.sku "
+        "LEFT JOIN costs c ON c.sku=o.sku "
         "WHERE o.created_at >= ? AND o.status NOT IN ('refunded','cancelled') "
         "AND " + cat_filter + " "
         "GROUP BY o.sku ORDER BY gmv DESC", (cut, cat)).fetchall()

@@ -104,7 +104,10 @@ def scan(db_path=None) -> list:
                     continue
                 if _recent_same(con, "R2", m["sku"], hours=72):
                     continue
-                target = m["cost"] / (1 - MARGIN_TARGET - 0.15)
+                denom = 1 - MARGIN_TARGET - m["commission_rate"]
+                if denom <= 0:
+                    continue
+                target = (m["unit_cost"] + m["logistics_cost"]) / denom
                 new_price = float(round(target / 10) * 10)
                 if new_price <= m["price"]:
                     continue
@@ -138,7 +141,7 @@ def scan(db_path=None) -> list:
             for m in metrics:
                 if m["units30"] != 0 or m["stock"] <= 30:
                     continue
-                floor = m["cost"] * 1.15
+                floor = m["unit_cost"] * 1.15
                 new_price = max(float(round(m["price"] * 0.9)), floor)
                 if new_price <= floor + 0.01:
                     continue
@@ -369,6 +372,16 @@ def tick(db_path=None) -> dict:
         res = execute_action(path, r["id"])
         if res["ok"]:
             executed += 1
+
+    if executed:
+        from opsboard.core import alerts
+        con = _connect(path)
+        try:
+            alerts.send(con, alerts.tick_message(con, executed, len(new_ids)))
+        except Exception:  # noqa: BLE001 - 告警失败不能影响自动化
+            pass
+        finally:
+            con.close()
     return {"new": len(new_ids), "executed": executed, "ts": db.now()}
 
 

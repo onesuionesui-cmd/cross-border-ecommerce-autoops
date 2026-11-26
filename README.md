@@ -59,16 +59,18 @@
 ### 方式一：装进客户端的 skills 目录（推荐）
 
 ```bash
-git clone https://github.com/onesuionesui-cmd/cross-border-ecommerce-autoops.git \
+git clone https://github.com/<your-account>/cross-border-ecommerce-autoops.git \
   ~/.claude/skills/cross-border-ecommerce-autoops
 ```
 
 Windows（PowerShell）：
 
 ```powershell
-git clone https://github.com/onesuionesui-cmd/cross-border-ecommerce-autoops.git `
+git clone https://github.com/<your-account>/cross-border-ecommerce-autoops.git `
   "$env:USERPROFILE\.claude\skills\cross-border-ecommerce-autoops"
 ```
+
+把 `<your-account>` 换成仓库页面上的账号（fork 后用自己的）。
 
 目录名要和 `SKILL.md` 里 `name: cross-border-ecommerce-autoops` 保持一致，否则部分客户端扫不到。
 
@@ -270,6 +272,8 @@ py -3 opsboard\main.py
 
 品类页右上角「同步平台数据」会调用 Ozon / Wildberries 的官方接口拉最近 7 / 30 / 90 天订单；没有凭证时明确报缺哪一项，不会拿演示数据冒充真实数据。
 
+商品页「成本档案」按 SKU 填真实成本、佣金比例、单均物流，毛利与 R2 提价目标价都按档案重算；没填的走设置页默认值。凭证用 Windows DPAPI 加密存储，数据库拷走也读不到 Key。设置页可开自动刷新（30 秒–15 分钟）和告警推送（飞书群机器人 / 通用 webhook）。不想装 Python 的机器可以用 `build_exe.bat` 打出 `dist\OpsBoard.exe`。
+
 默认跑演示数据（48 个 SKU、90 天订单）。**首次启动会自动执行一轮规则**，演示库里的库存与价格会被"模拟执行"改动，可在设置页「重置演示数据」恢复。
 
 | 规则 | 触发 | 动作 |
@@ -313,14 +317,15 @@ py -3 app\ecom_console.py
 ├── CONTRIBUTING.md           # 提交规范：事实要能追溯、数字带口径
 ├── run_console.bat           # 双击启动提示词工作台
 ├── run_opsboard.bat          # 双击启动运营看板
+├── build_exe.bat             # 用 PyInstaller 打 dist\OpsBoard.exe
 ├── app/
 │   └── ecom_console.py       # 提示词工作台：拼输入、翻规则、可选调模型
 ├── opsboard/                 # 运营看板：数据、规则、执行、审计
 │   ├── main.py
 │   ├── README.md             # 规则表、护栏、接口接入与已知限制
-│   ├── core/                 # db / analytics / automation
+│   ├── core/                 # db / secure / analytics / sync / alerts / automation
 │   ├── connectors/           # ozon / wb / csv_import
-│   └── ui/                   # 主窗口、图表与表格控件
+│   └── ui/                   # 主窗口、成本档案窗、图表与可排序表格
 ├── docs/
 │   ├── desktop-app.md        # 面板的启动、页签、模型接入与边界
 │   ├── usage-guide.md        # 使用指南与提问模板

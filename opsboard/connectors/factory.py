@@ -11,14 +11,14 @@ from opsboard.core import db
 def for_platform(con: sqlite3.Connection, platform: str):
     name = (platform or "").lower()
     if "ozon" in name:
-        client_id = db.get_setting(con, "ozon.client_id")
-        api_key = db.get_setting(con, "ozon.api_key")
+        client_id = db.get_secret(con, "ozon.client_id")
+        api_key = db.get_secret(con, "ozon.api_key")
         if client_id and api_key:
             from opsboard.connectors.ozon import OzonClient
             return OzonClient(client_id, api_key, db.get_setting(con, "ozon.warehouse_id")), ""
         return None, "（Ozon 凭证未配置）"
     if "wildberries" in name:
-        token = db.get_setting(con, "wb.token")
+        token = db.get_secret(con, "wb.token")
         if token:
             from opsboard.connectors.wb import WBClient
             return WBClient(token), ""

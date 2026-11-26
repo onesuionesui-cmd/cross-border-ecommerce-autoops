@@ -173,17 +173,41 @@ class BarChart(Chart):
                              fill=C.MUTED, font=C.font(8))
 
 
-class Table(ttk.Frame):
-    """带滚动条的只读表格。列定义 (key, 标题, 宽度, 对齐)。"""
+def _sort_key(text):
+    """把展示文本还原成可比较的值：₽1.2万 / 13.5% / 1,234 / 已签收。"""
+    raw = str(text).strip()
+    if not raw or raw == "—":
+        return (2, 0.0, "")
+    cleaned = raw.replace("₽", "").replace(",", "").replace(" ", "")
+    try:
+        if cleaned.endswith("%"):
+            return (0, float(cleaned[:-1]), "")
+        if cleaned.endswith("万"):
+            return (0, float(cleaned[:-1]) * 10000, "")
+        return (0, float(cleaned), "")
+    except ValueError:
+        return (1, 0.0, cleaned.lower())
 
-    def __init__(self, master, columns: list, height: int = 8):
+
+class Table(ttk.Frame):
+    """带滚动条的只读表格，点列头排序。列定义 (key, 标题, 宽度, 对齐)。"""
+
+    def __init__(self, master, columns: list, height: int = 8, sortable: bool = True):
         super().__init__(master)
         self.columns = columns
+        self._titles = {c[0]: c[1] for c in columns}
+        self._rows: list = []
+        self._row_id_key = ""
+        self._tag_key = ""
+        self._sort_col: str | None = None
+        self._sort_desc = False
         keys = [c[0] for c in columns]
         self.tree = ttk.Treeview(self, columns=keys, show="headings", height=height,
                                  selectmode="browse")
         for idx, (key, title, width, anchor) in enumerate(columns):
-            self.tree.heading(key, text=title, anchor=anchor)
+            self.tree.heading(
+                key, text=title, anchor=anchor,
+                command=(lambda k=key: self.sort_by(k)) if sortable else "")
             self.tree.column(key, width=width, minwidth=48, anchor=anchor,
                              stretch=(idx == len(columns) - 1))
 
@@ -200,18 +224,43 @@ class Table(ttk.Frame):
         self.tree.tag_configure("alt", background="#fbfcfd")
 
     def set_rows(self, rows: list, tag_key: str = "", row_id_key: str = "") -> None:
+        self._rows = list(rows)
+        self._tag_key = tag_key
+        self._row_id_key = row_id_key
+        self._render()
+
+    def _render(self) -> None:
         self.tree.delete(*self.tree.get_children())
+        rows = self._sorted_rows()
         for idx, row in enumerate(rows):
             tags = [row.get("_tag", "alt" if idx % 2 else "")]
-            if tag_key and row.get(tag_key):
-                tags.append(str(row[tag_key]))
+            if self._tag_key and row.get(self._tag_key):
+                tags.append(str(row[self._tag_key]))
             values = [row.get(c[0], "") for c in self.columns]
-            iid = str(row.get(row_id_key)) if row_id_key and row.get(row_id_key) else ""
+            iid = str(row.get(self._row_id_key)) if self._row_id_key and row.get(self._row_id_key) else ""
             if iid:
                 self.tree.insert("", "end", iid=iid, values=values,
                                  tags=[t for t in tags if t])
             else:
                 self.tree.insert("", "end", values=values, tags=[t for t in tags if t])
+
+    def _sorted_rows(self) -> list:
+        if not self._sort_col:
+            return self._rows
+        return sorted(self._rows, key=lambda r: _sort_key(r.get(self._sort_col, "")),
+                      reverse=self._sort_desc)
+
+    def sort_by(self, key: str) -> None:
+        if self._sort_col == key:
+            self._sort_desc = not self._sort_desc
+        else:
+            self._sort_col, self._sort_desc = key, False
+        for col in self._titles:
+            mark = ""
+            if col == self._sort_col:
+                mark = " ▼" if self._sort_desc else " ▲"
+            self.tree.heading(col, text=self._titles[col] + mark)
+        self._render()
 
     def selected_id(self) -> str | None:
         sel = self.tree.selection()

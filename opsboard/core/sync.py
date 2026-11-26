@@ -55,9 +55,9 @@ def pull(db_path, days: int = 30) -> dict:
     """同步 Ozon / Wildberries 订单。返回每个平台的入库条数与错误。"""
     con = _connect(db_path)
     try:
-        ozon_id = db.get_setting(con, "ozon.client_id")
-        ozon_key = db.get_setting(con, "ozon.api_key")
-        wb_token = db.get_setting(con, "wb.token")
+        ozon_id = db.get_secret(con, "ozon.client_id")
+        ozon_key = db.get_secret(con, "ozon.api_key")
+        wb_token = db.get_secret(con, "wb.token")
 
         results: dict = {}
         errors: list = []
@@ -116,6 +116,7 @@ def _pull_ozon(con, client_id: str, api_key: str, days: int) -> dict:
     added = skipped = 0
     local_cat = {r["sku"]: (r["category"] or "") for r in
                  con.execute("SELECT sku, category FROM products")}
+    profiles = db.costs_map(con)
 
     for posting in postings:
         order_id = "OZ-" + str(posting.get("posting_number") or "")
@@ -132,7 +133,8 @@ def _pull_ozon(con, client_id: str, api_key: str, days: int) -> dict:
                 skipped += 1
                 continue
             ok = _insert(con, f"{order_id}-{sku}", "Ozon", sku, qty, price,
-                         round(price * qty * COMMISSION_RATE, 2), 0.0,
+                         round(price * qty * _rate_for(con, profiles, sku), 2),
+                         _logistics_for(con, profiles, sku),
                          status, "", local_cat.get(sku, ""), created)
             added += 1 if ok else 0
             skipped += 0 if ok else 1
@@ -149,6 +151,7 @@ def _pull_wb(con, token: str, days: int) -> dict:
     rows = client.orders(date_from)
 
     added = skipped = 0
+    profiles = db.costs_map(con)
     for row in rows:
         order_id = "WB-" + str(row.get("srid") or row.get("number") or "")
         if order_id == "WB-":
@@ -163,11 +166,26 @@ def _pull_wb(con, token: str, days: int) -> dict:
         status = "cancelled" if row.get("isCancel") else "synced"
         created = _iso(row.get("date") or "")
         ok = _insert(con, order_id, "Wildberries", sku, 1, price,
-                     round(price * COMMISSION_RATE, 2), 0.0,
+                     round(price * _rate_for(con, profiles, sku), 2),
+                     _logistics_for(con, profiles, sku),
                      status, str(row.get("oblast") or ""), category, created)
         added += 1 if ok else 0
         skipped += 0 if ok else 1
     return {"added": added, "skipped": skipped}
+
+
+def _rate_for(con, profiles: dict, sku: str) -> float:
+    p = profiles.get(sku) or {}
+    if p.get("commission") is not None:
+        return float(p["commission"])
+    return float(db.get_setting(con, "finance.commission", "0.15") or 0.15)
+
+
+def _logistics_for(con, profiles: dict, sku: str) -> float:
+    p = profiles.get(sku) or {}
+    if p.get("logistics") is not None:
+        return float(p["logistics"])
+    return float(db.get_setting(con, "finance.logistics", "0") or 0)
 
 
 def _insert(con, order_id, platform, sku, qty, price, commission, logistics,

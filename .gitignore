@@ -32,6 +32,9 @@ yarn-error.log*
 # 生成物与临时数据
 output/
 tmp/
+build/
+dist/
+*.spec
 *.log
 *.tmp
 *.csv

@@ -93,6 +93,15 @@ CREATE TABLE IF NOT EXISTS settings (
     value TEXT
 );
 
+CREATE TABLE IF NOT EXISTS costs (
+    sku          TEXT PRIMARY KEY,
+    unit_cost    REAL,
+    commission   REAL,
+    logistics    REAL,
+    note         TEXT,
+    updated_at   TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_orders_sku ON orders(sku);
 CREATE INDEX IF NOT EXISTS idx_orders_time ON orders(created_at);
 CREATE INDEX IF NOT EXISTS idx_actions_status ON actions(status);
@@ -116,6 +125,14 @@ DEFAULT_SETTINGS = {
     "wb.token": "",
     "last.scan": "",
     "last.sync": "",
+    "ui.geometry": "",
+    "ui.refresh": "0",
+    "finance.commission": "0.15",
+    "finance.logistics": "0",
+    "alert.enabled": "0",
+    "alert.webhook": "",
+    "alert.min_interval": "900",
+    "last.alert": "",
 }
 
 TITLES = [
@@ -172,7 +189,7 @@ def init_db(seed: bool = True, reset: bool = False) -> None:
     for key, value in DEFAULT_SETTINGS.items():
         con.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (key, value))
     if reset:
-        for table in ("orders", "ads", "actions", "audit", "inventory_moves", "products"):
+        for table in ("orders", "ads", "actions", "audit", "inventory_moves", "products", "costs"):
             con.execute(f"DELETE FROM {table}")
         con.execute("DELETE FROM settings")
         for key, value in DEFAULT_SETTINGS.items():
@@ -201,6 +218,37 @@ def set_setting(con: sqlite3.Connection, key: str, value: str) -> None:
 
 def get_settings(con: sqlite3.Connection) -> dict:
     return {r["key"]: r["value"] for r in con.execute("SELECT key, value FROM settings")}
+
+
+def get_secret(con: sqlite3.Connection, key: str) -> str:
+    """读凭证：兼容老的明文值，DPAPI 密文解不开时返回空。"""
+    from opsboard.core import secure
+    return secure.unprotect(get_setting(con, key, ""))
+
+
+def set_secret(con: sqlite3.Connection, key: str, value: str) -> None:
+    from opsboard.core import secure
+    set_setting(con, key, secure.protect(value.strip()) if value.strip() else "")
+
+
+# ------------------------------------------------------------------ 成本档案
+
+def costs_map(con: sqlite3.Connection) -> dict:
+    return {r["sku"]: dict(r) for r in con.execute("SELECT * FROM costs")}
+
+
+def save_cost(con: sqlite3.Connection, sku: str, unit_cost: float | None,
+              commission: float | None, logistics: float | None, note: str = "") -> None:
+    con.execute(
+        "INSERT INTO costs(sku, unit_cost, commission, logistics, note, updated_at) "
+        "VALUES(?,?,?,?,?,?) ON CONFLICT(sku) DO UPDATE SET "
+        "unit_cost=excluded.unit_cost, commission=excluded.commission, "
+        "logistics=excluded.logistics, note=excluded.note, updated_at=excluded.updated_at",
+        (sku, unit_cost, commission, logistics, note, now()))
+
+
+def clear_cost(con: sqlite3.Connection, sku: str) -> None:
+    con.execute("DELETE FROM costs WHERE sku=?", (sku,))
 
 
 # ------------------------------------------------------------------ 种子数据
