@@ -1,6 +1,6 @@
 # OpsBoard · 本地跨境电商运营面板
 
-一个跑在本机的桌面面板，把 Ozon / Wildberries 店铺的日常经营收进一个窗口：看数据、按规则动手、每次动手留痕且可撤销。
+一个跑在本机的桌面面板，把 Ozon / Wildberries / Yandex Market / Trendyol / Kaspi / Uzum 店铺的日常经营收进一个窗口：看数据、按规则动手、每次动手留痕且可撤销。
 
 原生 Tkinter，不是网页，不起本地服务，不需要浏览器。数据只写本机 SQLite。
 
@@ -20,7 +20,7 @@
 
 OpsBoard 的回应是：**把"看"和"动手"放进同一个本地程序，并且给动手加上护栏、审计和回滚。**
 
-它服务的范围很明确：**你自己店铺的经营**。平台 API 只开放卖家自己的订单、商品、库存、广告数据，拿不到全平台的类目销量——所以它不是选品工具，选品需要另接外部数据源（见「已知边界」）。
+它服务的范围很明确：**你自己店铺的经营**。平台 API 只开放卖家自己的订单、商品、库存、广告数据，拿不到全平台的类目销量——所以它不是全站选品工具；它能做的是用自有订单验证需求，再把平台搜索/类目信号集中到一个页面（见 `docs/platform-sales-data.md`）。
 
 ---
 
@@ -36,7 +36,8 @@ OpsBoard 的回应是：**把"看"和"动手"放进同一个本地程序，并�
 | **审计日志** | 谁触发、改了什么、依据是什么，全部落库；选中可看明细 |
 | **设置** | 平台凭证、成本默认值、护栏、自动刷新、告警、CSV 导入、重置演示数据 |
 | **成本档案** | 按 SKU 填真实成本、佣金比例、单均物流；毛利、库存货值、提价目标价按档案重算 |
-| **平台同步** | Ozon `/v3/posting/fbs/list`、WB `/api/v1/supplier/orders` 拉订单入库，按订单号去重 |
+| **平台** | 登记 Ozon / WB / Yandex Market / Trendyol / Kaspi / Uzum / Hepsiburada 的官方接口、自有数据、选品数据与配置状态；选中可测试连接，直接跳设置 |
+| **平台同步** | Ozon、WB、Yandex Market、Trendyol、Kaspi、Uzum 六家官方 Seller API 只读拉订单，按订单号去重；未配置的平台跳过，不拿演示数据顶替 |
 | **告警** | 自动执行后推摘要到飞书群机器人或通用 webhook，带节流 |
 | **凭证加密** | Api-Key / Token 用 Windows DPAPI 加密存储，绑定当前账户 |
 | **打包** | `build_exe.bat` 产出单文件 `dist\OpsBoard.exe`，目标机器不用装 Python |
@@ -104,8 +105,12 @@ build_exe.bat
 
 - **Ozon**：Client-Id、Api-Key；要改库存还必须填仓库 ID（不填会在执行时报错，不会假装成功）
 - **Wildberries**：Token，只读接口可用；写操作本版未接入
+- **Yandex Market**：Api-Key、Campaign ID（卖家后台的活动 ID）
+- **Trendyol**：Seller ID、API Key、API Secret
+- **Kaspi.kz**：X-Auth-Token
+- **Uzum Market**：API Key、Shop IDs（多个用逗号分隔，如 `12345,67890`）
 
-填完点「测试 Ozon / 测试 WB」验证。凭证会用 DPAPI 加密后落库。
+填完点对应平台的「测试连接」验证。凭证会用 DPAPI 加密后落库。各平台能拿到什么、拿不到什么，见 `docs/platform-sales-data.md`。
 
 ### 3. 填成本档案
 
@@ -115,9 +120,9 @@ build_exe.bat
 
 ### 4. 同步订单
 
-品类页「同步平台数据」按当前区间（7 / 30 / 90 天）拉订单。没有凭证时会明确报缺哪一项，不会拿演示数据冒充。
+品类页「同步平台数据」按当前区间（7 / 30 / 90 天）拉订单。没有凭证的平台会被跳过；全部未配置时会明确提示，不会拿演示数据冒充。
 
-第一次接真实店铺，建议先拉 7 天，核对条数再放大。
+新平台第一次接，建议先拉 7 天，核对条数再放大。Kaspi 的订单条目要逐单再查一次，订单多时会慢一些；Yandex 按 Campaign 授权；Uzum 的 `shopIds` 必填。
 
 ### 5. 调自动化
 
@@ -159,13 +164,16 @@ py -3 opsboard\main.py --selftest         # 构建界面后自动关闭，自检
 ```
 Ozon：新增 128 条，跳过 4 条
 Wildberries：新增 96 条，跳过 0 条
+Yandex Market：新增 37 条，跳过 2 条
+Trendyol：新增 54 条，跳过 0 条
+Kaspi.kz：新增 41 条，跳过 1 条
+Uzum Market：新增 18 条，跳过 0 条
 ```
 
-没有凭证时：
+没有凭证时（只列已配置平台，未配置直接跳过）：
 
 ```
-Ozon：失败（未配置 Client-Id / Api-Key）
-Wildberries：失败（未配置 Token）
+未配置任何平台凭证，已跳过同步
 ```
 
 ### 自动执行后的审计
@@ -195,15 +203,16 @@ OpsBoard 自动执行 11 条 · 新增待办 6
 ```
 
 - 数据只落本机，不上传；告警只发规则名、SKU、结果，不发凭证与订单明细。
-- `ozon.api_key`、`wb.token` 用 Windows DPAPI 加密，绑定当前 Windows 账户。数据库被拷走也解不开；换机器或换账户要重新填一次。
+- `ozon.api_key`、`wb.token`、`yandex.api_key`、`trendyol.api_key`、`trendyol.api_secret`、`kaspi.token`、`uzum.token` 用 Windows DPAPI 加密，绑定当前 Windows 账户。数据库被拷走也解不开；换机器或换账户要重新填一次。
 - 想换数据库位置：设环境变量 `ECOM_OPS_DB` 指向别的文件。
 
 ---
 
 ## 七、已知边界
 
-- **拿不到全平台数据**：卖家 API 只给自店的订单、商品、库存、广告。品类页的占比是"你自己店铺的品类结构"，不是平台市场份额。选品要靠 MPStats / Moneyplace 这类外部数据源，本仓库不做前台页面抓取。
-- **平台同步未用真实凭证联调**：端点按官方文档实现，首次接入请先用 7 天窗口核对条数。
+- **拿不到全平台数据**：卖家 API 只给自店的订单、商品、库存、广告。品类页的占比是"你自己店铺的品类结构"，不是平台市场份额。WB 的搜索词报告、Ozon 的搜索/加购指标能补一部分需求信号，但跨店销量仍要靠 MPStats / Moneyplace 这类外部数据源；本仓库不做前台页面抓取。
+- **新平台连接器未用真实凭证联调**：Yandex / Trendyol / Kaspi / Uzum 的端点、认证和字段按官方文档实现，首次接入请先用 7 天窗口核对条数；Kaspi 条目接口和 Uzum 日期单位如有差异，会在同步结果里报错而不是静默吞掉。
+- **Hepsiburada 暂未接连接器**：平台页只登记接口能力，避免未经验证的实现混进同步。
 - **WB 写操作未接入**：改价、改库存会明确报错并留痕。
 - **多店铺未支持**：商品与动作按单店铺建模，硬加会出现"动作打到错误店铺"的风险，需要先做 SKU 命名空间与动作路由。
 - **毛利口径**：总览与品类按订单上记录的实际佣金 / 物流；商品页与 R2 按当前成本档案。改过佣金后两者会不一致，这是有意的。
@@ -235,7 +244,7 @@ py -3 app\ecom_console.py
 ├── opsboard/                 # 主体：本地运营面板
 │   ├── main.py               # 入口（--reset / --tab / --selftest）
 │   ├── core/                 # db / secure / analytics / sync / alerts / automation
-│   ├── connectors/           # ozon / wb / csv_import
+│   ├── connectors/           # ozon / wb / yandex / trendyol / kaspi / uzum / registry
 │   └── ui/                   # 主窗口、成本档案窗、图表与可排序表格
 ├── run_opsboard.bat          # 双击启动面板
 ├── build_exe.bat             # 打包 dist\OpsBoard.exe
@@ -245,6 +254,7 @@ py -3 app\ecom_console.py
 ├── SKILL.md                  # 可选：自动化方案设计资料
 ├── docs/
 │   ├── region-rules/         # 四区域规则速查
+│   ├── platform-sales-data.md # 各平台销售/选品数据能力
 │   ├── usage-guide.md
 │   ├── desktop-app.md
 │   └── open-source-compliance.md

@@ -3,9 +3,9 @@
 
 原则：
 - 只用官方 Seller API，不碰后台 UI 抓取（封号风险且违反平台条款）；
-- 拿不到凭证就明确失败，不用演示数据冒充真实数据；
+- 拿不到凭证就跳过该平台，不用演示数据冒充真实数据；
 - 已入库的订单按 order_id 去重，重复同步不会翻倍；
-- 佣金缺失时按 15% 估算，并在审计里写明，避免毛利看起来像真账。
+- 佣金缺失时按默认比例估算，并在审计里写明，避免毛利看起来像真账。
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from __future__ import annotations
 import datetime as dt
 import sqlite3
 
+from opsboard.connectors import registry
 from opsboard.core import db
 
 COMMISSION_RATE = 0.15
@@ -52,50 +53,56 @@ OZON_STATUS = {
 
 
 def pull(db_path, days: int = 30) -> dict:
-    """同步 Ozon / Wildberries 订单。返回每个平台的入库条数与错误。"""
+    """同步所有已配置平台的订单；未配置的平台直接跳过。"""
     con = _connect(db_path)
     try:
-        ozon_id = db.get_secret(con, "ozon.client_id")
-        ozon_key = db.get_secret(con, "ozon.api_key")
-        wb_token = db.get_secret(con, "wb.token")
-
         results: dict = {}
         errors: list = []
 
-        if ozon_id and ozon_key:
+        def run(key: str, fn):
+            if not registry.configured(con, key):
+                return
+            name = registry.get(key).name
             try:
-                results["Ozon"] = _pull_ozon(con, ozon_id, ozon_key, days)
+                results[name] = fn()
             except Exception as exc:  # noqa: BLE001
-                results["Ozon"] = {"added": 0, "skipped": 0, "error": str(exc)}
-                errors.append(f"Ozon：{exc}")
-        else:
-            results["Ozon"] = {"added": 0, "skipped": 0, "error": "未配置 Client-Id / Api-Key"}
+                results[name] = {"added": 0, "skipped": 0, "error": str(exc)}
+                errors.append(f"{name}：{exc}")
 
-        if wb_token:
-            try:
-                results["Wildberries"] = _pull_wb(con, wb_token, days)
-            except Exception as exc:  # noqa: BLE001
-                results["Wildberries"] = {"added": 0, "skipped": 0, "error": str(exc)}
-                errors.append(f"Wildberries：{exc}")
-        else:
-            results["Wildberries"] = {"added": 0, "skipped": 0, "error": "未配置 Token"}
+        run("ozon", lambda: _pull_ozon(
+            con, db.get_secret(con, "ozon.client_id"),
+            db.get_secret(con, "ozon.api_key"), days))
+        run("wb", lambda: _pull_wb(con, db.get_secret(con, "wb.token"), days))
+        for key in ("yandex", "trendyol", "kaspi", "uzum"):
+            run(key, lambda k=key: _pull_generic(con, k, days))
+
+        if not results:
+            detail = "未配置任何平台凭证，已跳过同步"
+            db.add_audit(con, "user", "sync.pull", f"{days}天", detail)
+            return {"ok": False, "added": 0, "results": {}, "errors": [detail],
+                    "message": detail}
 
         added = sum(v.get("added", 0) for v in results.values())
         con.commit()
-        if any(not v.get("error") for v in results.values()):
-            db.set_setting(con, "last.sync", db.now())
-            con.commit()
-        errors = [f"{name}：{v['error']}" for name, v in results.items() if v.get("error")]
+        db.set_setting(con, "last.sync", db.now())
+        con.commit()
+        errors = [f"{name}：{v['error']}" for name, v in results.items()
+                  if v.get("error")]
+        warnings = [f"{name}：{w}" for name, v in results.items()
+                    for w in (v.get("warnings") or [])]
         detail = "；".join(
             f"{name} +{v.get('added', 0)}（跳过 {v.get('skipped', 0)}）"
             + (f"，失败：{v['error']}" if v.get("error") else "")
             for name, v in results.items())
-        db.add_audit(con, "user", "sync.pull", f"{days}天", detail)
+        if warnings:
+            detail += "；" + "；".join(warnings[:5])
+        db.add_audit(con, "user", "sync.pull", f"{days}天", detail[:900])
         return {
             "ok": not errors,
             "added": added,
             "results": results,
             "errors": errors,
+            "warnings": warnings,
             "message": detail,
         }
     finally:
@@ -169,6 +176,44 @@ def _pull_wb(con, token: str, days: int) -> dict:
                      round(price * _rate_for(con, profiles, sku), 2),
                      _logistics_for(con, profiles, sku),
                      status, str(row.get("oblast") or ""), category, created)
+        added += 1 if ok else 0
+        skipped += 0 if ok else 1
+    return {"added": added, "skipped": skipped}
+
+
+# ------------------------------------------------------------------ 新平台
+
+def _pull_generic(con, key: str, days: int) -> dict:
+    client = registry.make_client(con, key)
+    spec = registry.get(key)
+    rows = client.orders(days)
+    result = _insert_rows(con, spec.name, rows)
+    warnings = list(getattr(client, "warnings", []) or [])
+    if warnings:
+        result["warnings"] = warnings
+    return result
+
+
+def _insert_rows(con, platform: str, rows: list[dict]) -> dict:
+    added = skipped = 0
+    profiles = db.costs_map(con)
+    local_cat = {r["sku"]: (r["category"] or "") for r in
+                 con.execute("SELECT sku, category FROM products")}
+    for row in rows:
+        sku = str(row.get("sku") or "")
+        qty = int(row.get("qty") or 0)
+        price = float(row.get("price") or 0)
+        order_id = str(row.get("order_id") or "")
+        if not order_id or not sku or qty <= 0 or price <= 0:
+            skipped += 1
+            continue
+        category = str(row.get("category") or local_cat.get(sku, ""))
+        ok = _insert(con, order_id, platform, sku, qty, price,
+                     round(price * qty * _rate_for(con, profiles, sku), 2),
+                     _logistics_for(con, profiles, sku),
+                     str(row.get("status") or "paid"),
+                     str(row.get("region") or ""), category,
+                     str(row.get("created_at") or db.now()))
         added += 1 if ok else 0
         skipped += 0 if ok else 1
     return {"added": added, "skipped": skipped}

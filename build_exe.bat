@@ -6,7 +6,7 @@ if errorlevel 1 goto nopy
 py -3 -m PyInstaller --version >nul 2>nul
 if errorlevel 1 goto noinst
 echo Building OpsBoard.exe ...
-py -3 -m PyInstaller --noconfirm --clean --onefile --windowed --name OpsBoard --paths "%CD%" --distpath "%CD%\dist" --workpath "%CD%\build" --specpath "%CD%\build" opsboard\main.py
+py -3 -m PyInstaller --noconfirm --clean --onefile --windowed --name OpsBoard --paths "%CD%" --distpath "%CD%\dist" --workpath "%CD%\build" --specpath "%CD%\build" --hidden-import opsboard.connectors.ozon --hidden-import opsboard.connectors.wb --hidden-import opsboard.connectors.yandex --hidden-import opsboard.connectors.trendyol --hidden-import opsboard.connectors.kaspi --hidden-import opsboard.connectors.uzum --hidden-import opsboard.connectors.csv_import opsboard\main.py
 if errorlevel 1 goto failed
 echo.
 echo Built: %CD%\dist\OpsBoard.exe
