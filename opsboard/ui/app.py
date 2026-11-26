@@ -3,21 +3,24 @@
 
 from __future__ import annotations
 
+import csv
 import os
 import queue
+import re
 import threading
+import time
 import tkinter as tk
 import traceback
 from tkinter import filedialog, messagebox, ttk
 
-from opsboard.core import analytics, automation, db
+from opsboard.core import analytics, automation, db, sync
 from opsboard.ui import theme as C
 from opsboard.ui.widgets import (BarChart, KpiCard, LineChart, Table,
                                  fmt_int, fmt_money, fmt_pct)
 
 STATUS_LABEL = {
     "delivered": "已签收", "shipped": "已发货", "paid": "待发货",
-    "refunded": "已退款", "cancelled": "已取消",
+    "refunded": "已退款", "cancelled": "已取消", "synced": "平台同步",
 }
 ACTION_LABEL = {
     "replenish": "补货", "price_up": "提价", "markdown": "降价",
@@ -31,6 +34,8 @@ MODE_LABEL = {"auto": "自动", "manual": "手动", "off": "关闭"}
 
 
 class OpsApp(tk.Tk):
+    CAT_RANGES = {"近 7 天": 7, "近 30 天": 30, "近 90 天": 90}
+
     def __init__(self, db_path, start_scheduler: bool = True, selftest: bool = False,
                  initial_tab: str = ""):
         super().__init__()
@@ -46,6 +51,7 @@ class OpsApp(tk.Tk):
         self.configure(bg=C.BG)
         self._center()
         self._init_style()
+        self._restore_geometry()
 
         self.status_var = tk.StringVar(value="就绪")
         self._build_header()
@@ -65,6 +71,7 @@ class OpsApp(tk.Tk):
         self.lift()
         self.attributes("-topmost", True)
         self.after(900, lambda: self.attributes("-topmost", False))
+        self.bind("<F5>", lambda _e: self.refresh_all())
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # ---------------------------------------------------------- 骨架
@@ -74,6 +81,17 @@ class OpsApp(tk.Tk):
         x = max(0, (self.winfo_screenwidth() - 1280) // 2)
         y = max(0, (self.winfo_screenheight() - 820) // 2 - 30)
         self.geometry(f"1280x820+{x}+{y}")
+
+    def _restore_geometry(self) -> None:
+        saved = db.get_setting(self.con, "ui.geometry", "")
+        match = re.match(r"^(\d+)x(\d+)([+-]\d+)([+-]\d+)$", saved or "")
+        if not match:
+            return
+        width, height, x, y = (int(g) for g in match.groups())
+        if width < 1000 or height < 640:
+            return
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.geometry(f"{width}x{height}+{max(0, min(x, sw - width))}+{max(0, min(y, sh - height))}")
 
     def _init_style(self) -> None:
         style = ttk.Style(self)
@@ -136,8 +154,9 @@ class OpsApp(tk.Tk):
 
         frames = {}
         self._tab_order = []
-        for key, title in [("overview", "  总览  "), ("products", "  商品  "),
-                           ("orders", "  订单  "), ("automation", "  自动化  "),
+        for key, title in [("overview", "  总览  "), ("categories", "  品类  "),
+                           ("products", "  商品  "), ("orders", "  订单  "),
+                           ("automation", "  自动化  "),
                            ("audit", "  审计日志  "), ("settings", "  设置  ")]:
             frame = tk.Frame(self.nb, bg=C.BG)
             self.nb.add(frame, text=title)
@@ -145,6 +164,7 @@ class OpsApp(tk.Tk):
             self._tab_order.append(key)
 
         self._build_overview(frames["overview"])
+        self._build_categories(frames["categories"])
         self._build_products(frames["products"])
         self._build_orders(frames["orders"])
         self._build_automation(frames["automation"])
@@ -232,6 +252,210 @@ class OpsApp(tk.Tk):
         ], height=7)
         self.tbl_recent.pack(fill="both", expand=True)
 
+    # ---------------------------------------------------------- 品类
+
+    def _build_categories(self, parent: tk.Frame) -> None:
+        parent.columnconfigure(0, weight=1)
+        parent.rowconfigure(2, weight=3)
+        parent.rowconfigure(3, weight=2)
+
+        bar = tk.Frame(parent, bg=C.BG)
+        bar.grid(row=0, column=0, sticky="ew")
+        tk.Label(bar, text="统计区间", bg=C.BG, fg=C.MUTED, font=C.font(8)).pack(side="left")
+        self.var_cat_range = tk.StringVar(value="近 30 天")
+        cb = ttk.Combobox(bar, textvariable=self.var_cat_range, width=10,
+                          state="readonly", values=list(self.CAT_RANGES))
+        cb.pack(side="left", padx=6)
+        cb.bind("<<ComboboxSelected>>", lambda _e: self._refresh_categories())
+        ttk.Button(bar, text="同步平台数据", style="Accent.TButton",
+                   command=self._sync_data).pack(side="left", padx=(10, 6))
+        ttk.Button(bar, text="刷新", command=self.refresh_all).pack(side="left")
+        ttk.Button(bar, text="导出品类表", command=self._export_categories).pack(side="left", padx=6)
+        self.lbl_sync = tk.Label(bar, text="", bg=C.BG, fg=C.MUTED, font=C.font(8))
+        self.lbl_sync.pack(side="right")
+
+        cards = tk.Frame(parent, bg=C.BG)
+        cards.grid(row=1, column=0, sticky="ew", pady=8)
+        for col in range(4):
+            cards.columnconfigure(col, weight=1, uniform="cat")
+        self.cat_cards = {}
+        for idx, (key, label, color) in enumerate([
+            ("count", "在售品类", C.ACCENT),
+            ("gmv", "区间 GMV", C.GREEN),
+            ("top", "头部品类", "#6b5bd2"),
+            ("skus", "覆盖 SKU", "#0e8ea6"),
+        ]):
+            card = KpiCard(cards, label, "—", "", color)
+            card.grid(row=0, column=idx, sticky="nsew",
+                      padx=(0 if idx == 0 else 6, 0))
+            self.cat_cards[key] = card
+
+        mid = tk.Frame(parent, bg=C.BG)
+        mid.grid(row=2, column=0, sticky="nsew")
+        mid.columnconfigure(0, weight=3)
+        mid.columnconfigure(1, weight=2)
+        mid.rowconfigure(0, weight=1)
+
+        wrap_t, body_t = self._panel(mid, "品类表现（点击行查看明细）")
+        wrap_t.grid(row=0, column=0, sticky="nsew")
+        self.tbl_cat = Table(body_t, [
+            ("cat", "品类", 96, "w"), ("gmv", "GMV", 92, "e"),
+            ("share", "占比", 68, "e"), ("orders", "订单", 62, "e"),
+            ("units", "件数", 62, "e"), ("aov", "客单价", 82, "e"),
+            ("growth", "环比", 74, "e"), ("skus", "SKU", 54, "e"),
+        ], height=8)
+        self.tbl_cat.pack(fill="both", expand=True)
+        self.tbl_cat.tree.bind("<<TreeviewSelect>>", self._on_category_select)
+        self._cat_rows: list = []
+
+        right = tk.Frame(mid, bg=C.BG)
+        right.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+        right.columnconfigure(0, weight=1)
+        right.rowconfigure(0, weight=1)
+        right.rowconfigure(1, weight=1)
+
+        wrap_b, body_b = self._panel(right, "品类 GMV 排行")
+        wrap_b.grid(row=0, column=0, sticky="nsew")
+        self.chart_cat_bar = BarChart(body_b, height=150)
+        self.chart_cat_bar.pack(fill="both", expand=True)
+
+        wrap_l, body_l = self._panel(right, "选中品类 14 天走势")
+        wrap_l.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
+        self.chart_cat_line = LineChart(body_l, height=140)
+        self.chart_cat_line.pack(fill="both", expand=True)
+
+        wrap_s, body_s = self._panel(parent, "品类内 SKU")
+        wrap_s.grid(row=3, column=0, sticky="nsew", pady=(8, 0))
+        self.lbl_cat_mix = tk.Label(body_s, text="选中品类后显示平台构成",
+                                    bg=C.CARD, fg=C.MUTED, font=C.font(8), anchor="w")
+        self.lbl_cat_mix.pack(fill="x", pady=(0, 4))
+        self.tbl_cat_sku = Table(body_s, [
+            ("sku", "SKU", 92, "w"), ("title", "商品", 220, "w"),
+            ("gmv", "GMV", 92, "e"), ("units", "件数", 62, "e"),
+            ("orders", "订单", 62, "e"), ("profit", "毛利", 84, "e"),
+            ("margin", "毛利率", 74, "e"),
+        ], height=5)
+        self.tbl_cat_sku.pack(fill="both", expand=True)
+
+    def _cat_days(self) -> int:
+        return self.CAT_RANGES.get(self.var_cat_range.get(), 30)
+
+    def _refresh_categories(self) -> None:
+        days = self._cat_days()
+        cats = analytics.categories(self.con, days)
+        self._cat_rows = cats
+        total = sum(c["gmv"] for c in cats)
+        orders = sum(c["orders"] for c in cats)
+
+        self.cat_cards["count"].update_value(str(len(cats)), f"统计区间 {days} 天")
+        self.cat_cards["gmv"].update_value(fmt_money(total), f"{fmt_int(orders)} 单")
+        if cats:
+            top = cats[0]
+            self.cat_cards["top"].update_value(top["cat"][:5],
+                                               f"占比 {fmt_pct(top['share'])}")
+        else:
+            self.cat_cards["top"].update_value("—", "")
+        self.cat_cards["skus"].update_value(str(sum(c["skus"] for c in cats)), "各品类累加")
+
+        self.chart_cat_bar.set_data([(c["cat"], c["gmv"]) for c in cats[:8]])
+
+        rows = []
+        for idx, c in enumerate(cats):
+            rows.append({
+                "cat": c["cat"], "gmv": fmt_money(c["gmv"]),
+                "share": fmt_pct(c["share"]), "orders": fmt_int(c["orders"]),
+                "units": fmt_int(c["units"]), "aov": fmt_money(c["aov"]),
+                "growth": "—" if c["growth"] is None else f"{c['growth'] * 100:+.1f}%",
+                "skus": c["skus"], "_idx": str(idx),
+            })
+        self.tbl_cat.set_rows(rows, row_id_key="_idx")
+
+        if cats:
+            self.tbl_cat.tree.selection_set("0")
+            self._show_category(cats[0])
+        else:
+            self.tbl_cat_sku.set_rows([])
+            self.chart_cat_line.set_data([])
+            self.lbl_cat_mix.configure(text="当前区间没有成交数据")
+
+        last_sync = db.get_setting(self.con, "last.sync") or "—"
+        mode = "真实接口" if db.get_setting(self.con, "data.mode", "demo") == "live" else "演示数据"
+        self.lbl_sync.configure(text=f"数据来源：{mode} · 最后同步：{last_sync}")
+
+    def _on_category_select(self, _event=None) -> None:
+        iid = self.tbl_cat.selected_id()
+        if not iid:
+            return
+        try:
+            idx = int(iid)
+        except ValueError:
+            return
+        if 0 <= idx < len(self._cat_rows):
+            self._show_category(self._cat_rows[idx])
+
+    def _show_category(self, row: dict) -> None:
+        detail = analytics.category_detail(self.con, row["cat"], self._cat_days())
+        self.chart_cat_line.set_data(detail["daily"])
+
+        sku_rows = []
+        for item in detail["skus"]:
+            profit = item["profit"]
+            margin = (float(profit) / float(item["gmv"])) if profit and item["gmv"] else None
+            sku_rows.append({
+                "sku": item["sku"], "title": item["title"],
+                "gmv": fmt_money(float(item["gmv"])),
+                "units": fmt_int(item["units"]), "orders": fmt_int(item["orders"]),
+                "profit": "—" if profit is None else fmt_money(float(profit)),
+                "margin": "—" if margin is None else fmt_pct(margin),
+            })
+        self.tbl_cat_sku.set_rows(sku_rows)
+
+        mix = " · ".join(f"{p['platform']} {p['share'] * 100:.0f}%"
+                         for p in detail["platforms"]) or "—"
+        self.lbl_cat_mix.configure(
+            text=f"{row['cat']} · 平台构成：{mix} · SKU {len(detail['skus'])} 个")
+
+    def _export_categories(self) -> None:
+        if not self._cat_rows:
+            messagebox.showinfo("没有数据", "当前区间没有可导出的品类数据。")
+            return
+        path = filedialog.asksaveasfilename(
+            title="导出品类表", defaultextension=".csv",
+            initialfile=f"categories-{time.strftime('%Y%m%d')}.csv",
+            filetypes=[("CSV", "*.csv")])
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+                writer = csv.writer(fh)
+                writer.writerow(["品类", "GMV", "占比", "订单数", "件数",
+                                 "客单价", "环比", "SKU数"])
+                for c in self._cat_rows:
+                    writer.writerow([
+                        c["cat"], round(c["gmv"], 2), f"{c['share'] * 100:.2f}%",
+                        c["orders"], c["units"], round(c["aov"], 2),
+                        "" if c["growth"] is None else f"{c['growth'] * 100:.2f}%",
+                        c["skus"],
+                    ])
+        except OSError as exc:
+            messagebox.showerror("导出失败", str(exc))
+            return
+        self.status_var.set("已导出：" + path)
+
+    def _sync_data(self) -> None:
+        days = self._cat_days()
+        self.status_var.set("正在同步平台订单…")
+
+        def worker():
+            try:
+                result = sync.pull(self.db_path, days=days)
+            except Exception as exc:  # noqa: BLE001
+                self.queue.put({"sync_error": str(exc)})
+                return
+            self.queue.put({"sync": result})
+
+        threading.Thread(target=worker, daemon=True).start()
+
     # ---------------------------------------------------------- 商品
 
     def _build_products(self, parent: tk.Frame) -> None:
@@ -242,6 +466,12 @@ class OpsApp(tk.Tk):
         bar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         tk.Label(bar, text="全部 SKU（状态按库存与毛利自动标记）", bg=C.BG, fg=C.MUTED,
                  font=C.font(9)).pack(side="left")
+        self.var_prod_search = tk.StringVar()
+        search = ttk.Entry(bar, textvariable=self.var_prod_search, width=24)
+        search.pack(side="left", padx=(14, 6))
+        search.bind("<KeyRelease>", lambda _e: self._refresh_products())
+        tk.Label(bar, text="搜索 SKU / 名称", bg=C.BG, fg=C.MUTED,
+                 font=C.font(8)).pack(side="left")
         self.var_prod_filter = tk.StringVar(value="全部")
         cb = ttk.Combobox(bar, textvariable=self.var_prod_filter, width=10, state="readonly",
                           values=["全部", "断货风险", "低毛利", "滞销", "正常"])
@@ -288,7 +518,7 @@ class OpsApp(tk.Tk):
         bar.grid(row=1, column=0, sticky="ew", pady=6)
         self.var_order_filter = tk.StringVar(value="全部")
         cb = ttk.Combobox(bar, textvariable=self.var_order_filter, width=10, state="readonly",
-                          values=["全部", "待发货", "已发货", "已签收", "已退款", "已取消"])
+                          values=["全部", "待发货", "已发货", "已签收", "平台同步", "已退款", "已取消"])
         cb.pack(side="right")
         cb.bind("<<ComboboxSelected>>", lambda _e: self._refresh_orders())
         tk.Label(bar, text="状态", bg=C.BG, fg=C.MUTED, font=C.font(8)).pack(side="right", padx=6)
@@ -483,6 +713,7 @@ class OpsApp(tk.Tk):
     def refresh_all(self) -> None:
         try:
             self._refresh_overview()
+            self._refresh_categories()
             self._refresh_products()
             self._refresh_orders()
             self._refresh_automation()
@@ -546,6 +777,10 @@ class OpsApp(tk.Tk):
 
     def _refresh_products(self) -> None:
         metrics = analytics.product_metrics(self.con)
+        query = self.var_prod_search.get().strip().lower() if hasattr(self, "var_prod_search") else ""
+        if query:
+            metrics = [m for m in metrics
+                       if query in m["sku"].lower() or query in m["title"].lower()]
         flt = self.var_prod_filter.get()
         if flt != "全部":
             metrics = [m for m in metrics if m["flag"] == flt]
@@ -857,6 +1092,30 @@ class OpsApp(tk.Tk):
         if "test_error" in event:
             self.status_var.set("连接失败")
             messagebox.showerror("连接失败", event["test_error"])
+            return
+        if "sync" in event:
+            res = event["sync"]
+            lines = []
+            for name, info in res["results"].items():
+                if info.get("error"):
+                    lines.append(f"{name}：失败（{info['error']}）")
+                else:
+                    lines.append(f"{name}：新增 {info.get('added', 0)} 条，跳过 {info.get('skipped', 0)} 条")
+            text = "\n".join(lines)
+            self.refresh_all()
+            if res.get("added"):
+                self.status_var.set(f"同步完成：新增 {res['added']} 条订单")
+                messagebox.showinfo("同步完成", text)
+            else:
+                self.status_var.set("同步未获取到新订单")
+                messagebox.showwarning(
+                    "同步结果",
+                    text + "\n\n订单同步走平台官方 API，需要先在设置里填凭证；"
+                           "没有凭证时演示库仍可查品类结构。")
+            return
+        if "sync_error" in event:
+            self.status_var.set("同步失败")
+            messagebox.showerror("同步失败", event["sync_error"])
 
     def report_callback_exception(self, exc, val, tb) -> None:
         """界面回调里的异常不能只打到 stdout（pythonw 下没有控制台）。"""
@@ -871,6 +1130,11 @@ class OpsApp(tk.Tk):
             pass
 
     def _on_close(self) -> None:
+        try:
+            db.set_setting(self.con, "ui.geometry", self.geometry())
+            self.con.commit()
+        except Exception:  # noqa: BLE001 - 关窗时不该因为记尺寸失败而卡住
+            pass
         try:
             self.scheduler.stop()
         finally:

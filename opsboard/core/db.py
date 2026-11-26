@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS orders (
     logistics  REAL NOT NULL,
     status     TEXT NOT NULL,
     region     TEXT,
+    category   TEXT,
     created_at TEXT NOT NULL
 );
 
@@ -114,6 +115,7 @@ DEFAULT_SETTINGS = {
     "ozon.warehouse_id": "",
     "wb.token": "",
     "last.scan": "",
+    "last.sync": "",
 }
 
 TITLES = [
@@ -163,6 +165,10 @@ def now() -> str:
 def init_db(seed: bool = True, reset: bool = False) -> None:
     con = connect()
     con.executescript(SCHEMA)
+    # 轻量迁移：老库补 category 列
+    cols = [row[1] for row in con.execute("PRAGMA table_info(orders)")]
+    if "category" not in cols:
+        con.execute("ALTER TABLE orders ADD COLUMN category TEXT")
     for key, value in DEFAULT_SETTINGS.items():
         con.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (key, value))
     if reset:
@@ -270,22 +276,23 @@ def _seed(con: sqlite3.Connection) -> None:
             seq += 1
             order_rows.append((
                 f"{sku[:2]}-{day.strftime('%y%m%d')}-{seq:04d}", prod[2], sku, qty, price,
-                commission, logistics, status, rng.choice(REGIONS),
+                commission, logistics, status, rng.choice(REGIONS), prod[3],
                 f"{day.isoformat()} {rng.randint(8, 23):02d}:{rng.randint(0, 59):02d}:00",
             ))
 
     con.executemany(
         "INSERT INTO orders(order_id,platform,sku,qty,price,commission,logistics,"
-        "status,region,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)", order_rows)
+        "status,region,category,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)", order_rows)
 
     # 卡单：30 小时前付款未发货
     stuck_sku = "OZ-1010"
     ts = (dt.datetime.now() - dt.timedelta(hours=30)).strftime("%Y-%m-%d %H:%M:%S")
     con.execute(
         "INSERT INTO orders(order_id,platform,sku,qty,price,commission,logistics,"
-        "status,region,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        "status,region,category,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
         (f"OZ-STUCK-{today.strftime('%y%m%d')}", "Ozon", stuck_sku, 2, by_sku[stuck_sku][5],
-         round(by_sku[stuck_sku][5] * 2 * 0.15, 2), 260.0, "paid", "莫斯科", ts))
+         round(by_sku[stuck_sku][5] * 2 * 0.15, 2), 260.0, "paid", "莫斯科",
+         by_sku[stuck_sku][3], ts))
 
     # 广告：近 30 天
     ads_rows = []

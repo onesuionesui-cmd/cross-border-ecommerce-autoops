@@ -133,11 +133,14 @@ class LineChart(Chart):
                          fill=C.TEXT, font=C.font(8, True))
 
         step = max(1, n // 6)
+        last_x = -999.0
         for i in range(0, n, step):
             self.create_text(xs[i], h - 10, text=self._data[i][0], fill=C.MUTED,
                              font=C.font(8))
-        self.create_text(xs[-1], h - 10, text=self._data[-1][0], fill=C.MUTED,
-                         font=C.font(8))
+            last_x = xs[i]
+        if xs[-1] - last_x >= 34:
+            self.create_text(xs[-1], h - 10, text=self._data[-1][0], fill=C.MUTED,
+                             font=C.font(8))
 
 
 class BarChart(Chart):

@@ -145,3 +145,90 @@ def platform_split(con: sqlite3.Connection, days: int = 30) -> list:
 def order_stats(con: sqlite3.Connection) -> dict:
     rows = con.execute("SELECT status, COUNT(*) n FROM orders GROUP BY status").fetchall()
     return {r["status"]: int(r["n"]) for r in rows}
+
+
+# ------------------------------------------------------------------ 品类
+
+CAT_EXPR = "COALESCE(NULLIF(o.category, ''), p.category, '未分类')"
+
+
+def categories(con: sqlite3.Connection, days: int = 30) -> list:
+    """按品类聚合 GMV、单量、件数，并给出环比与占比。"""
+    cut = _cutoff(days)
+    prev_cut = _cutoff(days * 2)
+
+    cur_rows = con.execute(
+        "SELECT " + CAT_EXPR + " AS cat, "
+        "SUM(o.price*o.qty) gmv, COUNT(*) orders, SUM(o.qty) units, "
+        "COUNT(DISTINCT o.sku) skus "
+        "FROM orders o LEFT JOIN products p ON p.sku=o.sku "
+        "WHERE o.created_at >= ? AND o.status NOT IN ('refunded','cancelled') "
+        "GROUP BY cat ORDER BY gmv DESC", (cut,)).fetchall()
+
+    prev_rows = con.execute(
+        "SELECT " + CAT_EXPR + " AS cat, SUM(o.price*o.qty) gmv "
+        "FROM orders o LEFT JOIN products p ON p.sku=o.sku "
+        "WHERE o.created_at >= ? AND o.created_at < ? "
+        "AND o.status NOT IN ('refunded','cancelled') "
+        "GROUP BY cat", (prev_cut, cut)).fetchall()
+    prev = {r["cat"]: float(r["gmv"]) for r in prev_rows}
+
+    total = sum(float(r["gmv"]) for r in cur_rows) or 1.0
+    result = []
+    for r in cur_rows:
+        gmv = float(r["gmv"])
+        before = prev.get(r["cat"], 0.0)
+        result.append({
+            "cat": r["cat"],
+            "gmv": gmv,
+            "orders": int(r["orders"]),
+            "units": int(r["units"]),
+            "skus": int(r["skus"]),
+            "share": gmv / total,
+            "aov": gmv / r["orders"] if r["orders"] else 0.0,
+            "growth": ((gmv - before) / before) if before > 0 else None,
+        })
+    return result
+
+
+def category_detail(con: sqlite3.Connection, cat: str, days: int = 30) -> dict:
+    """单个品类：SKU 明细、平台构成、近 14 天走势。"""
+    cut = _cutoff(days)
+    cat_filter = CAT_EXPR + " = ?"
+
+    sku_rows = con.execute(
+        "SELECT o.sku, COALESCE(MAX(p.title), o.sku) title, "
+        "SUM(o.price*o.qty) gmv, SUM(o.qty) units, COUNT(*) orders, "
+        "SUM(CASE WHEN p.cost IS NOT NULL THEN "
+        "    o.price*o.qty - o.commission - o.logistics - p.cost*o.qty END) profit "
+        "FROM orders o LEFT JOIN products p ON p.sku=o.sku "
+        "WHERE o.created_at >= ? AND o.status NOT IN ('refunded','cancelled') "
+        "AND " + cat_filter + " "
+        "GROUP BY o.sku ORDER BY gmv DESC", (cut, cat)).fetchall()
+
+    platform_rows = con.execute(
+        "SELECT o.platform, SUM(o.price*o.qty) gmv, COUNT(*) orders "
+        "FROM orders o LEFT JOIN products p ON p.sku=o.sku "
+        "WHERE o.created_at >= ? AND o.status NOT IN ('refunded','cancelled') "
+        "AND " + cat_filter + " GROUP BY o.platform ORDER BY gmv DESC",
+        (cut, cat)).fetchall()
+
+    daily_rows = {r["d"]: float(r["v"]) for r in con.execute(
+        "SELECT substr(o.created_at,1,10) d, SUM(o.price*o.qty) v "
+        "FROM orders o LEFT JOIN products p ON p.sku=o.sku "
+        "WHERE o.created_at >= ? AND o.status NOT IN ('refunded','cancelled') "
+        "AND " + cat_filter + " GROUP BY d", (_cutoff(13), cat))}
+
+    daily = []
+    for back in range(13, -1, -1):
+        day = (dt.date.today() - dt.timedelta(days=back)).isoformat()
+        daily.append((day[5:], daily_rows.get(day, 0.0)))
+
+    total = sum(float(r["gmv"]) for r in platform_rows) or 1.0
+    return {
+        "skus": [dict(r) for r in sku_rows],
+        "platforms": [{"platform": r["platform"], "gmv": float(r["gmv"]),
+                       "orders": int(r["orders"]), "share": float(r["gmv"]) / total}
+                      for r in platform_rows],
+        "daily": daily,
+    }
