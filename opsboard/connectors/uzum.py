@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import datetime as dt
 
-from opsboard.connectors.http import get_json
+from opsboard.connectors.http import ApiError, get_json
 
 BASE = "https://api-seller.uzum.uz/api/seller-openapi"
 
@@ -47,12 +47,19 @@ class UzumClient:
         rows: list[dict] = []
         end = dt.datetime.now()
         start = end - dt.timedelta(days=max(1, min(days, 365)))
-        # finance 接口的日期单位文档没写死；先按毫秒，空结果再按秒试一次。
+        # finance 接口的日期单位文档没写死；先按毫秒，空结果或参数报错再按秒试一次。
+        last_error: Exception | None = None
         for unit in (1000, 1):
-            rows = self._fetch(int(start.timestamp() * unit),
-                               int(end.timestamp() * unit))
+            try:
+                rows = self._fetch(int(start.timestamp() * unit),
+                                   int(end.timestamp() * unit))
+            except ApiError as exc:
+                last_error = exc
+                continue
             if rows:
                 break
+        if last_error and not rows:
+            raise last_error
         return rows
 
     def _fetch(self, date_from: int, date_to: int) -> list[dict]:
