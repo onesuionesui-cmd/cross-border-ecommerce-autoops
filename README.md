@@ -6,7 +6,9 @@
 [![Version](https://img.shields.io/badge/version-1.0.0-blue.svg)](CHANGELOG.md)
 [![Format](https://img.shields.io/badge/format-Agent%20Skills-orange.svg)](SKILL.md)
 
-**先说清楚它是什么**：这个仓库里**只有 Markdown 提示词、规则库和示例，没有可执行程序，没有安装脚本，不需要 API Key**。它的作用是让支持 Agent Skills 的客户端（Claude Code、Codex、Cursor 等）在遇到跨境电商问题时，按一套固定的、可核验的方法论作答，而不是随口给建议。
+**先说清楚它是什么**：仓库主体是 Markdown 提示词、规则库和示例，没有服务端、没有必须安装的依赖。核心用法是把 `SKILL.md` 交给支持 Agent Skills 的客户端（Claude Code、Codex、Cursor 等），让它在跨境电商问题上按一套固定的、可核验的方法论作答。
+
+另附一个**可选的本地桌面控制面板**（`app/`，Python + Tkinter，零第三方包，非网页），用来拼装标准输入、翻阅规则库、可选地直接调用模型出方案。不装它也能完整使用本 Skill。
 
 ---
 
@@ -50,7 +52,8 @@
 ### 前置条件
 
 - 一个支持 Agent Skills 的客户端：Claude Code、Codex、Cursor、Windsurf 或同类
-- 不需要 Python / Node，不需要装依赖，不需要填任何 Key
+- **只用 Skill**：不需要任何运行时，不需要装依赖，不需要填 Key
+- **要用桌面面板**：需要 Python 3.9+（安装时勾选 tcl/tk），仍然不需要第三方包
 - 只用纯文本模型也可以：把 `SKILL.md` 内容作为系统提示或对话前情粘贴进去即可
 
 ### 方式一：装进客户端的 skills 目录（推荐）
@@ -251,6 +254,35 @@ C JEJEMEME/PCoupangAPI｜待核实｜Partners API 为主，不适合卖家后台
 
 ---
 
+## 六、本地控制面板（可选，桌面版）
+
+想少打字、少翻文件，可以用仓库自带的桌面面板：`app/ecom_console.py`。原生 Tkinter 窗口，单文件，不起网页服务，不装第三方包，断网也能用。
+
+在仓库根目录启动：
+
+```powershell
+py -3 app\ecom_console.py
+```
+
+Windows 下也可以直接双击 `run_console.bat`（会自动依次尝试 `pyw` / `pythonw` / `python`）。想确认环境是否正常，跑一次 `py -3 app\ecom_console.py --selftest`，输出 `SELFTEST OK` 即界面可正常构建。
+
+| 页签 | 用途 |
+|---|---|
+| 方案生成器 | 填区域/平台/模块/现状/数据/目标/约束 → 「生成输入块」可直接贴给 Agent；「生成完整指令」会连同 `SKILL.md` 与模块子提示词一起打包 |
+| 规则库 · 区域 | 预览 `docs/region-rules/` 四篇 |
+| 开源清单 | 预览 `awesome-list/` 六类 |
+| 落地示例 | 预览 `examples/` 四份 |
+| 子提示词 | 预览 `prompts/` 七个，可单独复制 |
+| 历史 | 每次调模型的输入输出留档 |
+| 设置 | 填 OpenAI 兼容接口的 base_url / 模型 / Key；不填也能用复制功能 |
+| 自检 | 检查主技能、四区域规则、六份清单、四份示例、七个子提示词是否齐全 |
+
+两点边界：配置与历史只写在本机 `%APPDATA%\EcomAutoOps\`，不入库不上传；面板只负责拼输入、查文档、调模型，不会碰任何店铺后台。调云端模型时 `SKILL.md` 会作为 system 内容发出，所以**别把订单数据、客户信息、自己的 Key 填进「数据」框**。
+
+完整说明见 `docs/desktop-app.md`。
+
+---
+
 ## 仓库结构
 
 ```
@@ -259,7 +291,11 @@ C JEJEMEME/PCoupangAPI｜待核实｜Partners API 为主，不适合卖家后台
 ├── LICENSE                   # MIT
 ├── CHANGELOG.md
 ├── CONTRIBUTING.md           # 提交规范：事实要能追溯、数字带口径
+├── run_console.bat           # 双击启动桌面面板
+├── app/
+│   └── ecom_console.py       # 本地控制面板：拼输入、翻规则、可选调模型
 ├── docs/
+│   ├── desktop-app.md        # 面板的启动、页签、模型接入与边界
 │   ├── usage-guide.md        # 使用指南与提问模板
 │   ├── open-source-compliance.md   # 协议商用指引（AGPL / fair-code / 无 LICENSE）
 │   ├── region-rules/         # 四区域规则速查
