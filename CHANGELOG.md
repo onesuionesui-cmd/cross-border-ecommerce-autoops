@@ -1,5 +1,25 @@
 # Changelog
 
+## OpsBoard 0.4.0 · 2026-11-26 · 欧亚平台接入与选品数据说明
+
+### 新增
+- **欧亚平台连接器**：Yandex Market（Partner API）、Trendyol（Seller API）、Kaspi.kz（Shop API v2）、Uzum Market（Seller OpenAPI）只读订单同步；统一归一化为 `order_id / sku / qty / price / status / region / category / created_at`。
+- **平台注册表** `opsboard/connectors/registry.py`：凭证字段、接口类型、自有数据、选品数据、文档链接一处维护，同步与界面共用。
+- **平台页**：展示 7 个平台的接入状态、能拿到什么、选品数据边界；选中可测试连接，直接跳设置。
+- **设置页欧亚凭证区**：Yandex（Api-Key + Campaign ID）、Trendyol（Seller ID + API Key + Secret）、Kaspi（X-Auth-Token）、Uzum（API Key + Shop IDs）。
+- **CSV 导入平台选择**扩展到全部已登记平台。
+- **文档** `docs/platform-sales-data.md`：逐平台说明官方 API 能拿到自有订单/流量，哪些有平台级搜索信号，哪些只能靠付费第三方。
+
+### 改进
+- 同步只跑已配置平台，未配置直接跳过；不再把“未配置 Ozon/WB”当成同步失败。
+- 同步结果保留各平台警告（如 Kaspi 单条条目读取失败），不静默吞掉。
+- 凭证加密键扩展到 `yandex.api_key`、`trendyol.api_key`、`trendyol.api_secret`、`kaspi.token`、`uzum.token`。
+
+### 边界
+- 新连接器未用真实凭证联调；首次接入先用 7 天窗口核对条数。
+- Hepsiburada 只登记能力，未接连接器。
+- 平台页的“选品可用数据”是能力说明，不是全站销量；跨店选品仍需 MPStats / Moneyplace 等外部源。
+
 ## OpsBoard 0.3.0 · 2026-11-26 · 成本档案、告警与可交付性
 
 ### 新增

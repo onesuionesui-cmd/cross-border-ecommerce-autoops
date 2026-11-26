@@ -13,6 +13,7 @@ import tkinter as tk
 import traceback
 from tkinter import filedialog, messagebox, ttk
 
+from opsboard.connectors import registry
 from opsboard.core import alerts, analytics, automation, db, sync
 from opsboard.ui import theme as C
 from opsboard.ui.cost_dialog import CostDialog
@@ -37,7 +38,7 @@ MODE_LABEL = {"auto": "自动", "manual": "手动", "off": "关闭"}
 class OpsApp(tk.Tk):
     CAT_RANGES = {"近 7 天": 7, "近 30 天": 30, "近 90 天": 90}
     REFRESH_CHOICES = {"关闭": 0, "30 秒": 30, "60 秒": 60, "5 分钟": 300, "15 分钟": 900}
-    SECRET_KEYS = {"ozon.api_key", "wb.token"}
+    SECRET_KEYS = registry.secret_keys()
 
     def __init__(self, db_path, start_scheduler: bool = True, selftest: bool = False,
                  initial_tab: str = ""):
@@ -161,6 +162,7 @@ class OpsApp(tk.Tk):
         self._tab_order = []
         for key, title in [("overview", "  总览  "), ("categories", "  品类  "),
                            ("products", "  商品  "), ("orders", "  订单  "),
+                           ("platforms", "  平台  "),
                            ("automation", "  自动化  "),
                            ("audit", "  审计日志  "), ("settings", "  设置  ")]:
             frame = tk.Frame(self.nb, bg=C.BG)
@@ -172,6 +174,7 @@ class OpsApp(tk.Tk):
         self._build_categories(frames["categories"])
         self._build_products(frames["products"])
         self._build_orders(frames["orders"])
+        self._build_platforms(frames["platforms"])
         self._build_automation(frames["automation"])
         self._build_audit(frames["audit"])
         self._build_settings(frames["settings"])
@@ -548,6 +551,101 @@ class OpsApp(tk.Tk):
         ], height=14)
         self.tbl_orders.pack(fill="both", expand=True)
 
+    # ---------------------------------------------------------- 平台
+
+    def _build_platforms(self, parent: tk.Frame) -> None:
+        parent.columnconfigure(0, weight=1)
+        parent.rowconfigure(2, weight=1)
+
+        head = tk.Frame(parent, bg=C.BG)
+        head.grid(row=0, column=0, sticky="ew")
+        self.lbl_platform_summary = tk.Label(
+            head, text="正在读取平台状态…", bg=C.BG, fg=C.TEXT,
+            font=C.font(11, True), anchor="w")
+        self.lbl_platform_summary.pack(side="left")
+        tk.Label(head, text="只接官方 Seller API；没有官方接口的平台不硬接",
+                 bg=C.BG, fg=C.MUTED, font=C.font(8)).pack(side="right")
+
+        bar = tk.Frame(parent, bg=C.BG)
+        bar.grid(row=1, column=0, sticky="ew", pady=6)
+        ttk.Button(bar, text="刷新状态", command=self._refresh_platforms).pack(side="left")
+        ttk.Button(bar, text="测试选中平台", command=self._test_selected_platform).pack(
+            side="left", padx=6)
+        ttk.Button(bar, text="去设置填凭证", command=lambda: self._select_tab("settings")).pack(
+            side="left")
+        tk.Label(bar, text="订单同步会跳过未配置平台，不会用演示数据顶替",
+                 bg=C.BG, fg=C.MUTED, font=C.font(8)).pack(side="right")
+
+        _, body = self._panel(parent, "欧亚平台接入与数据能力")
+        body.master.grid(row=2, column=0, sticky="nsew")
+        self.tbl_platforms = Table(body, [
+            ("name", "平台", 104, "w"), ("region", "区域", 150, "w"),
+            ("api", "官方接口", 100, "w"), ("own", "自有销售数据", 170, "w"),
+            ("selection", "选品可用数据", 330, "w"), ("status", "状态", 74, "e"),
+        ], height=8)
+        self.tbl_platforms.pack(fill="both", expand=True)
+        self.tbl_platforms.tree.bind("<<TreeviewSelect>>", self._on_platform_select)
+
+        _, detail = self._panel(parent, "选中平台")
+        detail.master.grid(row=3, column=0, sticky="nsew", pady=(8, 0))
+        self.platform_detail = tk.Text(detail, height=5, bg=C.CARD, fg=C.TEXT,
+                                       font=C.font(9), relief="flat", wrap="word")
+        self.platform_detail.pack(fill="both", expand=True)
+        self.platform_detail.configure(state="disabled")
+
+        self._platform_specs = {s.key: s for s in registry.specs()}
+
+    def _refresh_platforms(self) -> None:
+        configured = sum(1 for s in registry.specs()
+                         if s.implemented and registry.configured(self.con, s.key))
+        implemented = sum(1 for s in registry.specs() if s.implemented)
+        self.lbl_platform_summary.configure(
+            text=f"已接入 {implemented} 个官方接口平台 · 已配置 {configured} 个")
+
+        rows = []
+        for spec in registry.specs():
+            if not spec.implemented:
+                status, tag = "规划中", ""
+            elif registry.configured(self.con, spec.key):
+                status, tag = "已配置", "done"
+            else:
+                status, tag = "未配置", "warn"
+            rows.append({
+                "key": spec.key, "name": spec.name, "region": spec.region,
+                "api": spec.api, "own": spec.own_data,
+                "selection": spec.selection_data, "status": status, "_tag": tag,
+            })
+        self.tbl_platforms.set_rows(rows, row_id_key="key")
+        if not self.tbl_platforms.tree.selection() and rows:
+            self.tbl_platforms.tree.selection_set(rows[0]["key"])
+            self._on_platform_select()
+
+    def _on_platform_select(self, _event=None) -> None:
+        key = self.tbl_platforms.selected_id()
+        spec = self._platform_specs.get(key or "")
+        if not spec:
+            return
+        text = (f"{spec.name} · {spec.region}\n"
+                f"接口：{spec.api}    {spec.note}\n"
+                f"自有数据：{spec.own_data}\n"
+                f"选品数据：{spec.selection_data}\n"
+                f"文档：{spec.docs}")
+        self.platform_detail.configure(state="normal")
+        self.platform_detail.delete("1.0", "end")
+        self.platform_detail.insert("1.0", text)
+        self.platform_detail.configure(state="disabled")
+
+    def _test_selected_platform(self) -> None:
+        key = self.tbl_platforms.selected_id()
+        if not key:
+            self.status_var.set("先选一个平台")
+            return
+        self._test(key)
+
+    def _select_tab(self, key: str) -> None:
+        if key in self._tab_order:
+            self.nb.select(self._tab_order.index(key))
+
     # ---------------------------------------------------------- 自动化
 
     def _build_automation(self, parent: tk.Frame) -> None:
@@ -698,6 +796,28 @@ class OpsApp(tk.Tk):
                  font=C.font(8), justify="left").grid(
             row=10, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
+        platform_box = tk.LabelFrame(inner, text="欧亚平台凭证（官方 Seller API）",
+                                     bg=C.BG, fg=C.TEXT, font=C.font(10, True),
+                                     padx=10, pady=8)
+        platform_box.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        platform_box.columnconfigure(0, weight=1, uniform="plat")
+        platform_box.columnconfigure(1, weight=1, uniform="plat")
+        new_specs = [s for s in registry.specs()
+                     if s.implemented and s.key not in ("ozon", "wb")]
+        for idx, spec in enumerate(new_specs):
+            box = tk.LabelFrame(platform_box, text=spec.name, bg=C.BG, fg=C.TEXT,
+                                font=C.font(9, True), padx=8, pady=6)
+            box.grid(row=idx // 2, column=idx % 2, sticky="nsew", padx=4, pady=4)
+            box.columnconfigure(1, weight=1)
+            row = 0
+            for f in spec.fields:
+                field(box, row, f.label, f.key,
+                      show="*" if f.secret else None, hint=f.hint)
+                row += 2
+            ttk.Button(box, text="测试连接",
+                       command=lambda k=spec.key: self._test(k)).grid(
+                row=row, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
         self.var_auto = tk.BooleanVar(value=db.get_setting(self.con, "auto.enabled", "1") == "1")
         ttk.Checkbutton(right, text="启用自动执行（关闭后只扫描不执行）",
                         variable=self.var_auto).grid(row=0, column=0, columnspan=2, sticky="w")
@@ -737,7 +857,7 @@ class OpsApp(tk.Tk):
 
         alert_box = tk.LabelFrame(inner, text="告警通知", bg=C.BG, fg=C.TEXT,
                                   font=C.font(10, True), padx=12, pady=10)
-        alert_box.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        alert_box.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 8))
 
         self.var_alert = tk.BooleanVar(
             value=db.get_setting(self.con, "alert.enabled", "0") == "1")
@@ -761,20 +881,21 @@ class OpsApp(tk.Tk):
                    command=self._test_alert).grid(row=1, column=2, padx=(10, 0))
 
         save_row = tk.Frame(inner, bg=C.BG)
-        save_row.grid(row=2, column=0, columnspan=2, sticky="w", pady=6)
+        save_row.grid(row=3, column=0, columnspan=2, sticky="w", pady=6)
         ttk.Button(save_row, text="保存设置", style="Accent.TButton",
                    command=self._save_settings).pack(side="left")
         tk.Label(save_row, text="CSV 平台", bg=C.BG, fg=C.MUTED,
                  font=C.font(8)).pack(side="left", padx=(14, 4))
         self.var_import_platform = tk.StringVar(value="Ozon")
-        ttk.Combobox(save_row, textvariable=self.var_import_platform, width=12,
-                     state="readonly", values=["Ozon", "Wildberries"]).pack(side="left")
+        ttk.Combobox(save_row, textvariable=self.var_import_platform, width=14,
+                     state="readonly",
+                     values=[s.name for s in registry.specs()]).pack(side="left")
         ttk.Button(save_row, text="导入订单 CSV", command=self._import_csv).pack(side="left", padx=8)
         ttk.Button(save_row, text="打开数据目录", command=self._open_data_dir).pack(side="left")
         ttk.Button(save_row, text="重置演示数据", command=self._reset_demo).pack(side="left", padx=8)
 
         tk.Label(inner, text=f"数据库：{self.db_path}", bg=C.BG, fg=C.MUTED,
-                 font=C.font(8)).grid(row=3, column=0, columnspan=2, sticky="w")
+                 font=C.font(8)).grid(row=4, column=0, columnspan=2, sticky="w")
 
     # ---------------------------------------------------------- 刷新
 
@@ -784,6 +905,7 @@ class OpsApp(tk.Tk):
             self._refresh_categories()
             self._refresh_products()
             self._refresh_orders()
+            self._refresh_platforms()
             self._refresh_automation()
             self._refresh_audit()
             self._refresh_header()
@@ -1116,15 +1238,7 @@ class OpsApp(tk.Tk):
         def worker():
             con = db.connect()
             try:
-                if which == "ozon":
-                    from opsboard.connectors.ozon import OzonClient
-                    client = OzonClient(db.get_secret(con, "ozon.client_id"),
-                                        db.get_secret(con, "ozon.api_key"),
-                                        db.get_setting(con, "ozon.warehouse_id"))
-                else:
-                    from opsboard.connectors.wb import WBClient
-                    client = WBClient(db.get_secret(con, "wb.token"))
-                text = client.ping()
+                text = registry.ping(which, con)
             except Exception as exc:  # noqa: BLE001
                 self.queue.put({"test_error": str(exc)})
                 return
@@ -1140,7 +1254,7 @@ class OpsApp(tk.Tk):
             filetypes=[("CSV", "*.csv"), ("所有文件", "*.*")])
         if not path:
             return
-        platform = "Ozon" if self.var_platform_import() == "Ozon" else "Wildberries"
+        platform = self.var_platform_import()
         try:
             from opsboard.connectors.csv_import import import_orders_csv
             result = import_orders_csv(path, platform, self.con)
