@@ -1,0 +1,39 @@
+# 忽略规则
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+
+# 密钥与本地配置（示例中出现的 Key 一律不入库）
+.env
+.env.*
+!.env.example
+secrets/
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# Node
+node_modules/
+npm-debug.log*
+yarn-error.log*
+
+# 生成物与临时数据
+output/
+tmp/
+*.log
+*.tmp
+*.csv
+*.xlsx
+!docs/examples/**/*.csv
