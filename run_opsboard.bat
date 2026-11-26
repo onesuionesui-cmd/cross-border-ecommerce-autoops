@@ -2,12 +2,7 @@
 setlocal
 cd /d "%~dp0"
 
-if not exist "opsboard\main.py" (
-  echo [错误] 未找到 opsboard\main.py
-  echo 请确认本文件与 opsboard 目录在同一层。
-  pause
-  exit /b 1
-)
+if not exist "opsboard\main.py" goto :nofile
 
 where pyw >nul 2>&1
 if %errorlevel%==0 (
@@ -21,13 +16,25 @@ if %errorlevel%==0 (
   exit /b 0
 )
 
+where py >nul 2>&1
+if %errorlevel%==0 (
+  py -3 "opsboard\main.py"
+  exit /b 0
+)
+
 where python >nul 2>&1
 if %errorlevel%==0 (
   python "opsboard\main.py"
   exit /b 0
 )
 
-echo [错误] 没有找到 Python。
-echo 请安装 Python 3.9 或更高版本（安装时勾选 tcl/tk），然后重新双击本文件。
+echo [ERROR] Python not found.
+echo Install Python 3.9+ with tcl/tk enabled, then run this file again.
+pause
+exit /b 1
+
+:nofile
+echo [ERROR] opsboard\main.py not found.
+echo Keep this file in the repository root, next to the opsboard folder.
 pause
 exit /b 1

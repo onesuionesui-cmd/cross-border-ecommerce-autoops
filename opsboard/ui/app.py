@@ -7,6 +7,7 @@ import os
 import queue
 import threading
 import tkinter as tk
+import traceback
 from tkinter import filedialog, messagebox, ttk
 
 from opsboard.core import analytics, automation, db
@@ -61,6 +62,9 @@ class OpsApp(tk.Tk):
 
         self.after(400, self.refresh_all)
         self.after(900, self._poll_queue)
+        self.lift()
+        self.attributes("-topmost", True)
+        self.after(900, lambda: self.attributes("-topmost", False))
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # ---------------------------------------------------------- 骨架
@@ -853,6 +857,18 @@ class OpsApp(tk.Tk):
         if "test_error" in event:
             self.status_var.set("连接失败")
             messagebox.showerror("连接失败", event["test_error"])
+
+    def report_callback_exception(self, exc, val, tb) -> None:
+        """界面回调里的异常不能只打到 stdout（pythonw 下没有控制台）。"""
+        text = "".join(traceback.format_exception(exc, val, tb))
+        try:
+            (db.APP_DIR / "last_error.log").write_text(text, encoding="utf-8")
+        except OSError:
+            pass
+        try:
+            self.status_var.set("发生异常，详情见 last_error.log")
+        except Exception:  # noqa: BLE001
+            pass
 
     def _on_close(self) -> None:
         try:

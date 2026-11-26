@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import sys
+import traceback
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -29,23 +30,48 @@ def _arg_value(flag: str) -> str:
     return ""
 
 
+def _report_crash(text: str) -> None:
+    """pythonw 没有控制台，异常要落盘并弹窗，否则就是"点了没反应"。"""
+    try:
+        db.APP_DIR.mkdir(parents=True, exist_ok=True)
+        log = db.APP_DIR / "last_error.log"
+        log.write_text(text, encoding="utf-8", errors="replace")
+    except OSError:
+        log = Path("opsboard-error.log")
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showerror(
+            "OpsBoard 启动失败",
+            f"错误日志：\n{log}\n\n{text.strip()[-700:]}")
+        root.destroy()
+    except Exception:  # noqa: BLE001 - 连弹窗都起不来时只能靠日志
+        pass
+
+
 def main() -> int:
-    selftest = "--selftest" in sys.argv
-    if "--reset" in sys.argv:
-        db.init_db(reset=True)
-    else:
-        db.init_db()
+    try:
+        selftest = "--selftest" in sys.argv
+        if "--reset" in sys.argv:
+            db.init_db(reset=True)
+        else:
+            db.init_db()
 
-    app = OpsApp(db.DB_PATH, start_scheduler=not selftest, selftest=selftest,
-                 initial_tab=_arg_value("--tab"))
-    if selftest:
-        app.after(1600, app.destroy)
+        app = OpsApp(db.DB_PATH, start_scheduler=not selftest, selftest=selftest,
+                     initial_tab=_arg_value("--tab"))
+        if selftest:
+            app.after(1600, app.destroy)
+            app.mainloop()
+            print("SELFTEST OK")
+            return 0
+
         app.mainloop()
-        print("SELFTEST OK")
         return 0
-
-    app.mainloop()
-    return 0
+    except Exception:  # noqa: BLE001
+        _report_crash(traceback.format_exc())
+        return 1
 
 
 if __name__ == "__main__":
