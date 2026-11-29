@@ -136,7 +136,7 @@ build_exe.bat
 3. 结果按 A/B/C 排序：A 进试单，B 观察补数据，C 淘汰；选中行双击可打开 1688 商品页。
 4. 遇到登录过期、验证码、403，程序会停并提示人工处理，不自动绕过。
 
-默认安全值：搜索页最少间隔 45 秒、每天最多 12 轮；详情页每天最多 8 个；只跑一个 Space、一个页面，不并发。评分里的汇率 11.5、4 倍加价、850₽/kg 国际物流是实验假设，只用于排序，不是真实利润。
+默认安全值：搜索页最少间隔 45 秒、每天最多 12 轮；详情页每天最多 8 个；只跑一个 Space、一个页面，不并发。评分当前按汇率 12.35、家居 8 倍/宠物 5 倍到手价、国际物流 150₽ + 800₽/kg 估算；这些来自 2026-11-29 的平台样本，仍只用于排序，不是真实利润。
 
 选品标准、硬性门槛和实测记录见 `docs/1688-sourcing-criteria.md`；Ego Lite 接入细节见 `docs/ego-lite-1688-feasibility.md`。
 
@@ -280,6 +280,7 @@ py -3 app\ecom_console.py
 │   ├── region-rules/         # 四区域规则速查
 │   ├── platform-sales-data.md # 各平台销售/选品数据能力
 │   ├── 1688-sourcing-criteria.md # 1688 选品标准与实测记录
+│   ├── market-calibration.md  # 汇率、平台价格与物流校准
 │   ├── ego-lite-1688-feasibility.md # Ego Lite + 1688 可行性
 │   ├── usage-guide.md
 │   ├── desktop-app.md

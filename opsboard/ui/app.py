@@ -546,7 +546,7 @@ class OpsApp(tk.Tk):
         tk.Label(
             note,
             text="一次登录后复用 Ego Lite 的 1688 登录态；只取少量搜索结果，详情页限量；"
-                 "评分按汇率、4 倍加价和国际物流假设计算，结果用于筛选，不直接上架。",
+                 "评分按类目加价、汇率和国际物流假设计算，结果用于筛选，不直接上架。",
             bg=C.BG, fg=C.MUTED, font=C.font(8), anchor="w",
         ).pack(side="left")
 

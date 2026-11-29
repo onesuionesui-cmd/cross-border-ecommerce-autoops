@@ -15,12 +15,18 @@ from opsboard.sourcing.ego_client import EgoClient, EgoError
 
 CATEGORIES: dict[str, dict[str, Any]] = {
     "家居收纳": {
+        "slug": "home",
         "keywords": ["折叠收纳盒", "悬挂收纳袋", "抽屉分隔盒"],
         "match": ("收纳", "折叠", "整理", "储物"),
+        "target_markup": 8.0,
+        "default_weight_kg": 0.3,
     },
     "宠物清洁": {
+        "slug": "pet",
         "keywords": ["宠物梳毛刷", "宠物指甲剪", "宠物去毛刷"],
         "match": ("宠物", "猫", "狗", "梳", "指甲", "去毛"),
+        "target_markup": 4.0,
+        "default_weight_kg": 0.1,
     },
 }
 
@@ -86,9 +92,13 @@ class SourcingService:
 
     def _score(self, con: sqlite3.Connection, category: str, keyword: str,
                card: dict[str, Any], detail: dict[str, Any], run_id: int) -> dict[str, Any]:
-        fx = _f(con, "sourcing.fx_cny_rub", 11.5)
-        markup = _f(con, "sourcing.target_markup", 4.0)
-        intl_per_kg = _f(con, "sourcing.intl_rub_per_kg", 850)
+        fx = _f(con, "sourcing.fx_cny_rub", 12.35)
+        cat_cfg = CATEGORIES.get(category, {})
+        slug = str(cat_cfg.get("slug", "home"))
+        markup = _f(con, f"sourcing.target_markup_{slug}", float(cat_cfg.get("target_markup", 4.0)))
+        intl_per_kg = _f(con, "sourcing.intl_rub_per_kg", 800)
+        intl_fixed = _f(con, "sourcing.intl_fixed_rub", 150)
+        default_weight = _f(con, f"sourcing.default_weight_{slug}", float(cat_cfg.get("default_weight_kg", 0.2)))
         commission = _f(con, "finance.commission", 0.15)
         return_rate = _f(con, "sourcing.return_rate", 0.02)
         ad_rate = _f(con, "sourcing.ad_rate", 0.05)
@@ -99,12 +109,15 @@ class SourcingService:
         price_cny = _num(detail.get("price_min"), 0.0)
         if price_cny <= 0:
             price_cny = _num(card.get("purchase_price"), 0.0)
+        if price_cny < 0.5:
+            price_cny = 0.0
         freight_cny = _num(card.get("freight"), 0.0)
-        purchase_rub = round((price_cny + freight_cny) * fx, 2)
+        purchase_rub = round((price_cny + freight_cny) * fx, 2) if price_cny > 0 else 0.0
         target_price = round(max(purchase_rub * markup, purchase_rub + 1), 2)
 
-        weight = _num(detail.get("weight_kg"), 0.0) or _num(card.get("weight_kg"), 0.0)
-        intl = round((weight or 0.2) * intl_per_kg, 2)
+        actual_weight = _num(detail.get("weight_kg"), 0.0) or _num(card.get("weight_kg"), 0.0)
+        weight = actual_weight or default_weight
+        intl = round(intl_fixed + weight * intl_per_kg, 2)
 
         moq = str(detail.get("moq") or "")
         tags = str(card.get("tags") or "")
@@ -139,7 +152,7 @@ class SourcingService:
             repurchase_rate=repurchase,
             ship_48h=ship_48h,
             stock=None,
-            weight_kg=weight or None,
+            weight_kg=actual_weight or None,
             longest_side_cm=None,
             sku_count=detail.get("sku_count"),
             brand_or_ip=False,
@@ -210,6 +223,8 @@ class SourcingService:
             client = self._client(con)
             searched = client.search(keyword, limit=search_limit)
             cards = self._filter_cards(category, searched.get("cards", []))
+            cards = [c for c in cards
+                     if not c.get("purchase_price") or _num(c.get("purchase_price"), 0.0) >= 0.5]
             cards.sort(key=lambda c: (-_num(c.get("sales_count"), 0),
                                       -_num(c.get("repurchase_rate"), 0)))
             cards = cards[:max(1, search_limit)]
@@ -226,6 +241,7 @@ class SourcingService:
                     except EgoError as exc:
                         detail = {"_detail_error": str(exc)}
                 rows.append(self._score(con, category, keyword, card, detail, run_id))
+            rows = [r for r in rows if "采购价无效" not in str(r.get("reasons", ""))]
 
             for row in rows:
                 store.upsert_candidate(con, row)
