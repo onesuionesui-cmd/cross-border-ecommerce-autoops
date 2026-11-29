@@ -188,6 +188,8 @@ console.log(JSON.stringify({ ok: !loginRequired && !blocked, count: cards.length
 
     def detail(self, item_id: str) -> dict[str, Any]:
         self.wait_interval()
+        if self.min_interval and self.min_interval < 60:
+            time.sleep(60 - self.min_interval)
         url = f"https://detail.1688.com/offer/{item_id}.html"
         out = Path(tempfile.gettempdir()) / "opsboard_ego" / f"detail_{item_id}.json"
         script = """
