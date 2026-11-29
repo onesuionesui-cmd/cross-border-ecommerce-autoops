@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import os
 import queue
 import re
@@ -11,10 +12,13 @@ import threading
 import time
 import tkinter as tk
 import traceback
+import webbrowser
 from tkinter import filedialog, messagebox, ttk
 
 from opsboard.connectors import registry
 from opsboard.core import alerts, analytics, automation, db, sync
+from opsboard.sourcing import store
+from opsboard.sourcing.service import CATEGORIES, SourcingService
 from opsboard.ui import theme as C
 from opsboard.ui.cost_dialog import CostDialog
 from opsboard.ui.widgets import (BarChart, KpiCard, LineChart, Table,
@@ -161,7 +165,8 @@ class OpsApp(tk.Tk):
         frames = {}
         self._tab_order = []
         for key, title in [("overview", "  总览  "), ("categories", "  品类  "),
-                           ("products", "  商品  "), ("orders", "  订单  "),
+                           ("products", "  商品  "), ("sourcing", "  选品  "),
+                           ("orders", "  订单  "),
                            ("platforms", "  平台  "),
                            ("automation", "  自动化  "),
                            ("audit", "  审计日志  "), ("settings", "  设置  ")]:
@@ -173,6 +178,7 @@ class OpsApp(tk.Tk):
         self._build_overview(frames["overview"])
         self._build_categories(frames["categories"])
         self._build_products(frames["products"])
+        self._build_sourcing(frames["sourcing"])
         self._build_orders(frames["orders"])
         self._build_platforms(frames["platforms"])
         self._build_automation(frames["automation"])
@@ -506,6 +512,160 @@ class OpsApp(tk.Tk):
             ("units30", "30 天销量", 78, "e"), ("flag", "标记", 82, "w"),
         ], height=14)
         self.tbl_products.pack(fill="both", expand=True)
+
+    # ---------------------------------------------------------- 1688 选品
+
+    def _build_sourcing(self, parent: tk.Frame) -> None:
+        parent.columnconfigure(0, weight=1)
+        parent.rowconfigure(3, weight=1)
+
+        bar = tk.Frame(parent, bg=C.BG)
+        bar.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        tk.Label(bar, text="类目", bg=C.BG, fg=C.MUTED, font=C.font(8)).pack(side="left")
+        self.var_sourcing_cat = tk.StringVar(value="家居收纳")
+        cb_cat = ttk.Combobox(bar, textvariable=self.var_sourcing_cat, width=10,
+                              state="readonly", values=list(CATEGORIES))
+        cb_cat.pack(side="left", padx=(6, 14))
+        cb_cat.bind("<<ComboboxSelected>>", lambda _e: self._on_sourcing_category())
+
+        tk.Label(bar, text="关键词", bg=C.BG, fg=C.MUTED, font=C.font(8)).pack(side="left")
+        self.var_sourcing_kw = tk.StringVar(value=CATEGORIES["家居收纳"]["keywords"][0])
+        cb_kw = ttk.Combobox(bar, textvariable=self.var_sourcing_kw, width=18, state="normal",
+                             values=CATEGORIES["家居收纳"]["keywords"])
+        cb_kw.pack(side="left", padx=(6, 12))
+
+        ttk.Button(bar, text="开始采集", style="Accent.TButton",
+                   command=self.run_sourcing).pack(side="left")
+        ttk.Button(bar, text="刷新列表", command=self._refresh_sourcing).pack(side="left", padx=(8, 0))
+        ttk.Button(bar, text="打开 Ego Lite", command=self._open_ego).pack(side="left", padx=(8, 0))
+        self.lbl_sourcing = tk.Label(bar, text="", bg=C.BG, fg=C.MUTED, font=C.font(8))
+        self.lbl_sourcing.pack(side="right")
+
+        note = tk.Frame(parent, bg=C.BG)
+        note.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        tk.Label(
+            note,
+            text="一次登录后复用 Ego Lite 的 1688 登录态；只取少量搜索结果，详情页限量；"
+                 "评分按汇率、4 倍加价和国际物流假设计算，结果用于筛选，不直接上架。",
+            bg=C.BG, fg=C.MUTED, font=C.font(8), anchor="w",
+        ).pack(side="left")
+
+        _, body = self._panel(parent, "1688 候选品（A 级进入试单，B 级观察，C 级淘汰）")
+        body.master.grid(row=3, column=0, sticky="nsew")
+        self.tbl_sourcing = Table(body, [
+            ("grade", "评级", 52, "center"), ("score", "分数", 54, "e"),
+            ("title", "商品", 300, "w"), ("purchase_price", "到手价", 76, "e"),
+            ("freight", "运费", 64, "e"), ("sales_count", "销量", 82, "e"),
+            ("repurchase_rate", "回头率", 68, "e"), ("net_margin", "净利率", 68, "e"),
+            ("supplier", "供应商", 180, "w"), ("reasons", "淘汰/风险", 240, "w"),
+        ], height=14)
+        self.tbl_sourcing.pack(fill="both", expand=True)
+        self.tbl_sourcing.tree.bind("<Double-1>", self._open_sourcing_url)
+
+    def _on_sourcing_category(self) -> None:
+        cat = self.var_sourcing_cat.get()
+        values = CATEGORIES.get(cat, {}).get("keywords", [])
+        if values:
+            self.var_sourcing_kw.set(values[0])
+
+    @staticmethod
+    def _open_ego() -> None:
+        program_files = os.environ.get("PROGRAMFILES", "")
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        paths = []
+        if program_files:
+            paths.append(os.path.join(program_files, "Citro Labs", "ego lite", "Application", "ego.exe"))
+        if local_app:
+            paths.append(os.path.join(local_app, "Programs", "ego lite", "ego.exe"))
+        for path in paths:
+            if os.path.isfile(path):
+                try:
+                    os.startfile(path)  # type: ignore[attr-defined]
+                    return
+                except OSError:
+                    break
+        messagebox.showinfo("Ego Lite", "未找到 Ego Lite，请先完成安装。")
+
+    def run_sourcing(self) -> None:
+        if self.busy:
+            messagebox.showinfo("选品", "当前还有任务在跑，请稍等。")
+            return
+        category = self.var_sourcing_cat.get().strip()
+        keyword = self.var_sourcing_kw.get().strip()
+        if category not in CATEGORIES:
+            messagebox.showwarning("选品", "请选择实验类目。")
+            return
+        if not keyword:
+            messagebox.showwarning("选品", "请填写关键词。")
+            return
+        try:
+            search_limit = int(db.get_setting(self.con, "sourcing.search_limit", "50"))
+            detail_limit = int(db.get_setting(self.con, "sourcing.detail_limit", "5"))
+        except ValueError:
+            search_limit, detail_limit = 50, 5
+        self.busy = True
+        self.status_var.set(f"正在采集 1688：{category} / {keyword}")
+        self.lbl_sourcing.configure(text="采集中…")
+
+        def worker() -> None:
+            try:
+                result = SourcingService(self.db_path).collect(
+                    category, keyword, search_limit=search_limit, detail_limit=detail_limit)
+                self.queue.put({"sourcing": result})
+            except Exception as exc:  # noqa: BLE001
+                self.queue.put({"sourcing_error": str(exc)})
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _refresh_sourcing(self) -> None:
+        try:
+            rows = store.list_candidates(self.con, 300)
+        except Exception as exc:  # noqa: BLE001
+            self.lbl_sourcing.configure(text=f"读取失败：{exc}")
+            return
+        view = []
+        for r in rows:
+            try:
+                reasons = json.loads(r.get("reasons") or "[]")
+            except (TypeError, ValueError):
+                reasons = []
+            try:
+                missing = json.loads(r.get("missing") or "[]")
+            except (TypeError, ValueError):
+                missing = []
+            note = "；".join(reasons[:2])
+            if not note and missing:
+                note = "待补：" + "、".join(missing[:3])
+            rep = r.get("repurchase_rate")
+            view.append({
+                "item_id": r.get("item_id"),
+                "grade": r.get("grade") or "C",
+                "score": f"{float(r.get('score') or 0):.0f}",
+                "title": r.get("title") or "",
+                "purchase_price": fmt_money(float(r.get("purchase_price") or 0)),
+                "freight": fmt_money(float(r.get("freight") or 0)),
+                "sales_count": fmt_int(float(r.get("sales_count") or 0)),
+                "repurchase_rate": fmt_pct(float(rep)) if rep is not None else "—",
+                "net_margin": fmt_pct(float(r.get("net_margin") or 0) / 100.0)
+                if r.get("net_margin") is not None else "—",
+                "supplier": r.get("supplier") or "",
+                "reasons": note or "—",
+                "_tag": "" if r.get("grade") == "A" else ("warn" if r.get("grade") == "B" else "risk"),
+            })
+        self.tbl_sourcing.set_rows(view, "", "item_id")
+        counts = {g: sum(1 for x in view if x["grade"] == g) for g in ("A", "B", "C")}
+        self.lbl_sourcing.configure(
+            text=f"共 {len(view)} 条 · A {counts['A']} / B {counts['B']} / C {counts['C']}"
+            if view else "还没有候选，点“开始采集”")
+
+    def _open_sourcing_url(self, _event=None) -> None:
+        item_id = self.tbl_sourcing.selected_id()
+        if not item_id:
+            return
+        row = self.con.execute(
+            "SELECT url FROM sourcing_candidates WHERE item_id=?", (item_id,)).fetchone()
+        if row and row["url"]:
+            webbrowser.open(row["url"])
 
     # ---------------------------------------------------------- 订单
 
@@ -904,6 +1064,7 @@ class OpsApp(tk.Tk):
             self._refresh_overview()
             self._refresh_categories()
             self._refresh_products()
+            self._refresh_sourcing()
             self._refresh_orders()
             self._refresh_platforms()
             self._refresh_automation()
@@ -1307,6 +1468,21 @@ class OpsApp(tk.Tk):
         self.after(900, self._poll_queue)
 
     def _handle_event(self, event: dict) -> None:
+        if "sourcing" in event:
+            self.busy = False
+            res = event["sourcing"]
+            self.status_var.set(
+                f"选品完成：搜索 {res.get('searched', 0)}，入库 {res.get('kept', 0)}，"
+                f"详情 {res.get('detailed', 0)}")
+            self._refresh_sourcing()
+            return
+        if "sourcing_error" in event:
+            self.busy = False
+            msg = event["sourcing_error"]
+            self.lbl_sourcing.configure(text="采集失败")
+            self.status_var.set("选品失败：" + msg)
+            messagebox.showwarning("1688 选品未完成", msg)
+            return
         if "error" in event:
             self.busy = False
             self.status_var.set("扫描失败：" + event["error"])

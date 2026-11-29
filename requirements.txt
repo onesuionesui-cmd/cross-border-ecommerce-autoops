@@ -1,0 +1,2 @@
+# OpsBoard 只使用 Python 标准库；tkinter 需在安装 Python 时勾选 tcl/tk。
+# 这里保留文件是为了让依赖检查明确：没有第三方运行依赖。

@@ -102,9 +102,52 @@ CREATE TABLE IF NOT EXISTS costs (
     updated_at   TEXT
 );
 
+CREATE TABLE IF NOT EXISTS sourcing_runs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts          TEXT NOT NULL,
+    category    TEXT NOT NULL,
+    keyword     TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    items       INTEGER DEFAULT 0,
+    detail_items INTEGER DEFAULT 0,
+    error       TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sourcing_candidates (
+    item_id       TEXT PRIMARY KEY,
+    run_id        INTEGER,
+    category      TEXT NOT NULL,
+    keyword       TEXT NOT NULL,
+    title         TEXT NOT NULL,
+    url           TEXT NOT NULL,
+    image         TEXT,
+    purchase_price REAL,
+    freight       REAL,
+    sales_count   INTEGER,
+    sales_text    TEXT,
+    repurchase_rate REAL,
+    supplier      TEXT,
+    shop_years    INTEGER,
+    supplier_rating REAL,
+    quality_rate  REAL,
+    fulfillment_rate REAL,
+    ship_48h_rate REAL,
+    weight_kg     REAL,
+    moq           TEXT,
+    sku_count     INTEGER,
+    score         REAL,
+    grade         TEXT,
+    net_margin    REAL,
+    reasons       TEXT,
+    missing       TEXT,
+    collected_at  TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_orders_sku ON orders(sku);
 CREATE INDEX IF NOT EXISTS idx_orders_time ON orders(created_at);
 CREATE INDEX IF NOT EXISTS idx_actions_status ON actions(status);
+CREATE INDEX IF NOT EXISTS idx_sourcing_grade ON sourcing_candidates(grade);
+CREATE INDEX IF NOT EXISTS idx_sourcing_category ON sourcing_candidates(category);
 """
 
 DEFAULT_SETTINGS = {
@@ -129,6 +172,20 @@ DEFAULT_SETTINGS = {
     "ui.refresh": "0",
     "finance.commission": "0.15",
     "finance.logistics": "0",
+    "sourcing.ego_browser": "",
+    "sourcing.min_interval": "45",
+    "sourcing.search_limit": "50",
+    "sourcing.detail_limit": "5",
+    "sourcing.daily_search_limit": "12",
+    "sourcing.daily_detail_limit": "8",
+    "sourcing.fx_cny_rub": "11.5",
+    "sourcing.target_markup": "4.0",
+    "sourcing.intl_rub_per_kg": "850",
+    "sourcing.return_rate": "0.02",
+    "sourcing.ad_rate": "0.05",
+    "sourcing.tax_rate": "0.0",
+    "sourcing.fixed_fee": "0.0",
+    "sourcing.target_margin": "0.18",
     "alert.enabled": "0",
     "alert.webhook": "",
     "alert.min_interval": "900",

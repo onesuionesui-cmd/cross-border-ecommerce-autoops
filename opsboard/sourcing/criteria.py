@@ -34,6 +34,13 @@ class Candidate:
     brand_or_ip: bool = False
     restricted: bool = False
     risk_flags: tuple[str, ...] = ()
+    # 详情页可得的代理指标；费率统一用 0-1
+    quality_rate: float | None = None
+    fulfillment_rate: float | None = None
+    ship_48h_rate: float | None = None
+    shop_years: int | None = None
+    review_score: float | None = None
+    review_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -126,6 +133,8 @@ def _hard_gates(c: Candidate, e: UnitEconomics, net_rate: float) -> list[str]:
         gates.append("属于带电/液体/食品/化妆品等受限品")
     if net_rate < 0:
         gates.append("单位经济为负")
+    elif net_rate < 0.10:
+        gates.append("净利率低于 10%")
     if e.target_margin >= 1:
         gates.append("目标净利率配置无效")
     return gates
@@ -196,7 +205,14 @@ def _supplier_score(c: Candidate) -> tuple[float, list[str]]:
         score += 2
     else:
         missing.append("复购率低于 15%")
-    return score, missing
+
+    if c.quality_rate is not None:
+        score += 4 if c.quality_rate >= 0.99 else (2 if c.quality_rate >= 0.95 else 0)
+    if c.fulfillment_rate is not None:
+        score += 4 if c.fulfillment_rate >= 0.98 else (2 if c.fulfillment_rate >= 0.95 else 0)
+    if c.shop_years is not None:
+        score += 4 if c.shop_years >= 5 else (2 if c.shop_years >= 3 else 0)
+    return min(20.0, score), missing
 
 
 def _logistics_score(c: Candidate) -> tuple[float, list[str]]:
