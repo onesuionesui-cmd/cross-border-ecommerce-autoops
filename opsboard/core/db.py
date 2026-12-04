@@ -110,7 +110,10 @@ CREATE TABLE IF NOT EXISTS sourcing_runs (
     status      TEXT NOT NULL,
     items       INTEGER DEFAULT 0,
     detail_items INTEGER DEFAULT 0,
-    error       TEXT
+    error       TEXT,
+    source_url  TEXT,
+    pages       INTEGER DEFAULT 0,
+    stop_reason TEXT
 );
 
 CREATE TABLE IF NOT EXISTS sourcing_candidates (
@@ -178,12 +181,18 @@ DEFAULT_SETTINGS = {
     "sourcing.detail_limit": "5",
     "sourcing.daily_search_limit": "12",
     "sourcing.daily_detail_limit": "8",
+    "sourcing.daily_page_limit": "12",
+    "sourcing.page_gap": "8",
+    "sourcing.min_price_cny": "0.1",
+    "sourcing.low_price_warn_cny": "0.5",
     "sourcing.fx_cny_rub": "12.35",
     "sourcing.target_markup": "4.0",
     "sourcing.target_markup_home": "8.0",
     "sourcing.target_markup_pet": "4.0",
+    "sourcing.target_markup_beauty": "4.0",
     "sourcing.default_weight_home": "0.3",
     "sourcing.default_weight_pet": "0.1",
+    "sourcing.default_weight_beauty": "0.1",
     "sourcing.intl_fixed_rub": "150",
     "sourcing.intl_rub_per_kg": "800",
     "sourcing.return_rate": "0.02",
@@ -248,6 +257,12 @@ def init_db(seed: bool = True, reset: bool = False) -> None:
     cols = [row[1] for row in con.execute("PRAGMA table_info(orders)")]
     if "category" not in cols:
         con.execute("ALTER TABLE orders ADD COLUMN category TEXT")
+    # 采集运行表补“链接来源 / 页数 / 停止原因”（覆盖说明用）
+    run_cols = [row[1] for row in con.execute("PRAGMA table_info(sourcing_runs)")]
+    for name, ddl in (("source_url", "TEXT"), ("pages", "INTEGER DEFAULT 0"),
+                      ("stop_reason", "TEXT")):
+        if name not in run_cols:
+            con.execute(f"ALTER TABLE sourcing_runs ADD COLUMN {name} {ddl}")
     for key, value in DEFAULT_SETTINGS.items():
         con.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (key, value))
     if reset:

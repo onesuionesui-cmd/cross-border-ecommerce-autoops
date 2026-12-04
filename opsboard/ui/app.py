@@ -542,13 +542,29 @@ class OpsApp(tk.Tk):
         self.lbl_sourcing.pack(side="right")
 
         note = tk.Frame(parent, bg=C.BG)
-        note.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        note.grid(row=2, column=0, sticky="ew", pady=(0, 6))
         tk.Label(
             note,
             text="一次登录后复用 Ego Lite 的 1688 登录态；只取少量搜索结果，详情页限量；"
                  "评分按类目加价、汇率和国际物流假设计算，结果用于筛选，不直接上架。",
             bg=C.BG, fg=C.MUTED, font=C.font(8), anchor="w",
         ).pack(side="left")
+
+        # 按类目链接采集：贴 1688 搜索/类目链接，按原排序翻页
+        link_bar = tk.Frame(parent, bg=C.BG)
+        link_bar.grid(row=1, column=0, sticky="ew", pady=(0, 4))
+        tk.Label(link_bar, text="类目链接", bg=C.BG, fg=C.MUTED, font=C.font(8)).pack(side="left")
+        self.var_sourcing_url = tk.StringVar(value="")
+        ent_url = ttk.Entry(link_bar, textvariable=self.var_sourcing_url)
+        ent_url.pack(side="left", fill="x", expand=True, padx=(6, 8))
+        tk.Label(link_bar, text="页数", bg=C.BG, fg=C.MUTED, font=C.font(8)).pack(side="left")
+        self.var_sourcing_pages = tk.StringVar(value="1")
+        ttk.Spinbox(link_bar, from_=1, to=20, width=4,
+                    textvariable=self.var_sourcing_pages).pack(side="left", padx=(4, 8))
+        ttk.Button(link_bar, text="按链接采集",
+                   command=self.run_sourcing_url).pack(side="left")
+        self.lbl_link = tk.Label(link_bar, text="", bg=C.BG, fg=C.MUTED, font=C.font(8))
+        self.lbl_link.pack(side="right")
 
         _, body = self._panel(parent, "1688 候选品（A 级进入试单，B 级观察，C 级淘汰）")
         body.master.grid(row=3, column=0, sticky="nsew")
@@ -585,6 +601,37 @@ class OpsApp(tk.Tk):
                 except OSError:
                     break
         messagebox.showinfo("Ego Lite", "未找到 Ego Lite，请先完成安装。")
+
+    def run_sourcing_url(self) -> None:
+        if self.busy:
+            messagebox.showinfo("选品", "当前还有任务在跑，请稍等。")
+            return
+        url = self.var_sourcing_url.get().strip()
+        if not url:
+            messagebox.showwarning("选品", "请先粘贴 1688 类目或搜索链接。")
+            return
+        try:
+            pages = max(1, min(int(self.var_sourcing_pages.get()), 20))
+        except ValueError:
+            pages = 1
+        try:
+            detail_limit = int(db.get_setting(self.con, "sourcing.detail_limit", "5"))
+        except ValueError:
+            detail_limit = 5
+        self.busy = True
+        self.status_var.set("正在按类目链接采集 1688")
+        self.lbl_link.configure(text="采集中…")
+        self.lbl_sourcing.configure(text="采集中…")
+
+        def worker() -> None:
+            try:
+                result = SourcingService(self.db_path).collect_url(
+                    url, pages=pages, detail_limit=detail_limit)
+                self.queue.put({"sourcing_url": result})
+            except Exception as exc:  # noqa: BLE001
+                self.queue.put({"sourcing_error": str(exc)})
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def run_sourcing(self) -> None:
         if self.busy:
@@ -637,6 +684,10 @@ class OpsApp(tk.Tk):
             if not note and missing:
                 note = "待补：" + "、".join(missing[:3])
             rep = r.get("repurchase_rate")
+            sales_text = str(r.get("sales_text") or "")
+            sales_view = fmt_int(float(r.get("sales_count") or 0))
+            if "万" in sales_text:
+                sales_view = "≈" + sales_view        # 展示近似值，不写成精确销量
             view.append({
                 "item_id": r.get("item_id"),
                 "grade": r.get("grade") or "C",
@@ -644,7 +695,7 @@ class OpsApp(tk.Tk):
                 "title": r.get("title") or "",
                 "purchase_price": fmt_money(float(r.get("purchase_price") or 0)),
                 "freight": fmt_money(float(r.get("freight") or 0)),
-                "sales_count": fmt_int(float(r.get("sales_count") or 0)),
+                "sales_count": sales_view,
                 "repurchase_rate": fmt_pct(float(rep)) if rep is not None else "—",
                 "net_margin": fmt_pct(float(r.get("net_margin") or 0) / 100.0)
                 if r.get("net_margin") is not None else "—",
@@ -656,7 +707,13 @@ class OpsApp(tk.Tk):
         counts = {g: sum(1 for x in view if x["grade"] == g) for g in ("A", "B", "C")}
         self.lbl_sourcing.configure(
             text=f"共 {len(view)} 条 · A {counts['A']} / B {counts['B']} / C {counts['C']}"
-            if view else "还没有候选，点“开始采集”")
+            if view else "还没有候选，点“开始采集”或粘贴类目链接")
+        if not self.lbl_link.cget("text"):
+            last = store.last_run(self.con)
+            if last and last.get("source_url"):
+                self.lbl_link.configure(
+                    text=f"上次：{last.get('keyword') or ''} · {last.get('pages') or 0} 页 · "
+                         f"停止：{last.get('stop_reason') or '—'} · {last.get('status')}")
 
     def _open_sourcing_url(self, _event=None) -> None:
         item_id = self.tbl_sourcing.selected_id()
@@ -1474,6 +1531,18 @@ class OpsApp(tk.Tk):
             self.status_var.set(
                 f"选品完成：搜索 {res.get('searched', 0)}，入库 {res.get('kept', 0)}，"
                 f"详情 {res.get('detailed', 0)}")
+            self._refresh_sourcing()
+            return
+        if "sourcing_url" in event:
+            self.busy = False
+            res = event["sourcing_url"]
+            self.lbl_link.configure(
+                text=f"{res.get('keyword', '')} · {res.get('sort', '')} · "
+                     f"{res.get('pages_done', 0)}/{res.get('pages_requested', 0)} 页 · "
+                     f"停止：{res.get('stop_reason') or '—'}")
+            self.status_var.set(
+                f"按链接采集：{res.get('searched', 0)} 条，入库 {res.get('kept', 0)}，"
+                f"详情 {res.get('detailed', 0)}，状态 {res.get('status', '')}")
             self._refresh_sourcing()
             return
         if "sourcing_error" in event:

@@ -1,5 +1,29 @@
 # Changelog
 
+## OpsBoard 0.6.0 · 2026-12-04 · 按类目链接采集 1688（实验）
+
+### 新增
+- **按链接采集**：选品页新增“类目链接”输入 + 页数选择，粘贴 1688 搜索/类目链接即可按原排序翻页采集；CLI 入口 `--sourcing-url --pages --details`。
+- **链接解析层** `opsboard/sourcing/url_source.py`：GBK 关键词还原（UTF-8 误解码会得到乱码关键词）、`sortType` / `descendOrder` / `beginPage` 解析、翻页 URL 生成（保留其余参数）。
+- **化妆品类目**：slug `beauty`，默认加价 4 倍、默认重量 0.1kg；化妆品属受限/认证敏感类，改为“风险项 + 合规提示”，不再直接判死。
+- **覆盖说明落库**：`sourcing_runs` 增 `source_url / pages / stop_reason`；任务状态区分 `completed / empty / partial / blocked / failed`，页限不伪装末页。
+- **入口验证单** `docs/1688-entry-verification.md`：匿名 vs 登录对照、真实数据接口、分页验证、字段字典、已知缺口。
+
+### 改进
+- 卡片解析容错：销量在 `colDescAfter` 缺失时回退卡片全文（`已售10万+件`）；新增 `moq` 提取；价格无效阈值改为可配置 `sourcing.min_price_cny`（默认 0.1 元），0.1–0.5 元只标记“需核对计价单位”，不再静默丢弃。
+- 新增设置：`sourcing.daily_page_limit`（12 页/天）、`sourcing.page_gap`（8 秒）、`sourcing.low_price_warn_cny`、`sourcing.target_markup_beauty`、`sourcing.default_weight_beauty`。
+- 单测 19 条（新增 12 条链接解析/类目归类）；`--selftest` 通过。
+
+### 实测
+- 匿名：HTTP 200 只有 SPA 壳，`abResultData` 仅 1419 字符配置，0 张商品卡；第二次请求起下发 `x5secdata`；mtop 直连返回 `FAIL_SYS_ILLEGAL_ACCESS`。
+- 已登录：每页 58 条，`beginPage` 生效，2 页 116 条无重复。
+- 化妆品 2 页：入库 113 条（3 条价格无效剔除），113/113 缺“回头率”（类目页不展示），停止原因 `page_limit`。
+
+### 边界
+- 化妆品列表价是单片/单件价，未补箱规前单位经济必然为负，评分只能作粗筛。
+- 销量“10万+”为近似值，头部大量并列，不宜细排。
+- 末页与历史下界未验证。
+
 ## OpsBoard 0.5.0 · 2026-11-29 · 1688 选品分支（实验）
 
 ### 新增

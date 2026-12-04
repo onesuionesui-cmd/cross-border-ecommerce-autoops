@@ -16,11 +16,13 @@ def now_iso() -> str:
 
 
 def save_run(con: sqlite3.Connection, category: str, keyword: str,
-             status: str, items: int, detail_items: int, error: str = "") -> int:
+             status: str, items: int, detail_items: int, error: str = "",
+             source_url: str = "", pages: int = 0, stop_reason: str = "") -> int:
     cur = con.execute(
-        "INSERT INTO sourcing_runs (ts, category, keyword, status, items, detail_items, error) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (now_iso(), category, keyword, status, items, detail_items, error),
+        "INSERT INTO sourcing_runs (ts, category, keyword, status, items, detail_items, error, "
+        "source_url, pages, stop_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (now_iso(), category, keyword, status, items, detail_items, error,
+         source_url or None, pages, stop_reason or None),
     )
     con.commit()
     return int(cur.lastrowid)
@@ -77,6 +79,22 @@ def count_details_today(con: sqlite3.Connection) -> int:
         (today + "%",),
     ).fetchone()
     return int(row["n"] if row else 0)
+
+
+def count_pages_today(con: sqlite3.Connection) -> int:
+    """按链接采集时按“页”计配额，避免一次贴链接就把日限额跑满。"""
+    today = dt.date.today().isoformat()
+    row = con.execute(
+        "SELECT COALESCE(SUM(pages), 0) AS n FROM sourcing_runs "
+        "WHERE ts LIKE ? AND status IN ('completed', 'running', 'partial')",
+        (today + "%",),
+    ).fetchone()
+    return int(row["n"] if row else 0)
+
+
+def last_run(con: sqlite3.Connection) -> dict[str, Any] | None:
+    row = con.execute("SELECT * FROM sourcing_runs ORDER BY id DESC LIMIT 1").fetchone()
+    return dict(row) if row else None
 
 
 def search_candidates(con: sqlite3.Connection, text: str, limit: int = 100) -> list[dict[str, Any]]:

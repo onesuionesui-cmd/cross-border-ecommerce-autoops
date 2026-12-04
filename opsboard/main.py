@@ -6,10 +6,13 @@
     py -3 opsboard/main.py --reset    重置演示数据后启动
     py -3 opsboard/main.py --tab automation  直接打开某个页签
     py -3 opsboard/main.py --selftest 构建界面后自动关闭（自检）
+    py -3 opsboard/main.py --sourcing-url "https://s.1688.com/selloffer/offer_search.htm?..." --pages 2
+                                      不开界面，按类目链接采集并打印结果
 """
 
 from __future__ import annotations
 
+import json
 import sys
 import traceback
 from pathlib import Path
@@ -28,6 +31,38 @@ def _arg_value(flag: str) -> str:
         if idx + 1 < len(sys.argv):
             return sys.argv[idx + 1]
     return ""
+
+
+def _int_arg(flag: str, default: int) -> int:
+    try:
+        return int(_arg_value(flag) or default)
+    except ValueError:
+        return default
+
+
+def run_sourcing_cli(url: str) -> int:
+    """命令行采集：给链接 + 页数，直接落库并打印覆盖说明。"""
+    from opsboard.sourcing.service import SourcingService
+
+    db.init_db()
+    service = SourcingService(str(db.DB_PATH))
+    try:
+        result = service.collect_url(
+            url,
+            pages=_int_arg("--pages", 1),
+            detail_limit=_int_arg("--details", 0),
+            page_gap=_int_arg("--gap", 0) or None,
+        )
+    except Exception as exc:  # noqa: BLE001 - CLI 只要一行原因
+        print(f"FAILED: {exc}")
+        return 1
+
+    print(json.dumps({k: v for k, v in result.items() if k != "candidates"},
+                     ensure_ascii=False, indent=2))
+    for row in result.get("candidates", []):
+        print(f"{row['grade']} {row['score']:>5} {row['purchase_price']:>9.2f} "
+              f"{str(row.get('sales_count') or '-'):>7} {row['title'][:38]}")
+    return 0
 
 
 def _report_crash(text: str) -> None:
@@ -58,6 +93,10 @@ def main() -> int:
             db.init_db(reset=True)
         else:
             db.init_db()
+
+        sourcing_url = _arg_value("--sourcing-url")
+        if sourcing_url:
+            return run_sourcing_cli(sourcing_url)
 
         app = OpsApp(db.DB_PATH, start_scheduler=not selftest, selftest=selftest,
                      initial_tab=_arg_value("--tab"))

@@ -3,6 +3,10 @@
 
 只负责：启动 ego-browser.exe、运行一个页面脚本、读取 JSON 结果。
 不做评分、不做数据库写入、不做登录绕过。
+
+采集入口有两种：
+- search(keyword)：按关键词拼 1688 搜索 URL（GBK 编码）
+- search_url(url, pages)：按用户给的类目/搜索链接翻页采集，保留排序与分页参数
 """
 
 from __future__ import annotations
@@ -17,16 +21,75 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
+from opsboard.sourcing.url_source import describe, page_url, parse_search_url
+
 
 class EgoError(RuntimeError):
     pass
 
 
+# 卡片解析：搜索页一条商品卡片的字段。价格/销量/回头率容错取，缺就留空。
+_CARD_BODY = r"""
+    const seen = new Set();
+    return [...document.querySelectorAll('a[href*="detail.1688.com/offer/"]')]
+      .filter((a) => a.offsetWidth > 100 && a.innerText.trim().length > 10)
+      .map((a) => {
+        const href = a.href.split("?")[0];
+        if (seen.has(href)) return null;
+        seen.add(href);
+        const q = (name) => a.querySelector(`[class*="${name}"]`);
+        const priceRow = q("priceRow");
+        const desc = priceRow?.querySelector('[class*="colDesc"]')?.innerText ?? "";
+        let sales = priceRow?.querySelector('[class*="colDescAfter"]')?.innerText ?? "";
+        const tags = q("tagRow")?.innerText ?? "";
+        const title = q("titleText")?.innerText ?? "";
+        const shop = q("shopRow")?.innerText ?? "";
+        const img = a.querySelector("img")?.src ?? "";
+        let box = a;
+        for (let i = 0; i < 6 && box.parentElement; i++) {
+          box = box.parentElement;
+          if ((box.innerText || "").length > 120) break;
+        }
+        const whole = (box.innerText || "").replace(/\s+/g, " ");
+        if (!/\d/.test(sales)) {
+          const sm = whole.match(/(已售|全网)[\d.]+(万)?\+?\s*件/);
+          if (sm) sales = sm[0];
+        }
+        const flat = desc.replace(/\s+/g, "");
+        const priceMatch = flat.match(/¥([\d.]+)/);
+        const freightMatch = flat.match(/运费([\d.]+)元/);
+        const salesMatch = sales.replace(/\s+/g, "").match(/([\d.]+)(万)?\+?件/);
+        const salesCount = salesMatch ? Math.round(parseFloat(salesMatch[1]) * (salesMatch[2] ? 10000 : 1)) : null;
+        const repurchaseMatch = (tags + " " + whole).replace(/\s+/g, "").match(/回头率([\d.]+)%/);
+        const moqMatch = whole.match(/(\d+(?:件|个|盒|套|支|片)起批)/);
+        return {
+          item_id: href.match(/offer\/(\d+)\.html/)?.[1] ?? "",
+          title: title.trim(),
+          url: href,
+          image: img,
+          price_text: flat,
+          purchase_price: priceMatch ? parseFloat(priceMatch[1]) : null,
+          freight: freightMatch ? parseFloat(freightMatch[1]) : 0,
+          sales_text: sales.trim(),
+          sales_count: salesCount,
+          tags: tags.replace(/\n+/g, " | ").trim(),
+          repurchase_rate: repurchaseMatch ? Math.min(1, parseInt(repurchaseMatch[1], 10) / 100) : null,
+          moq: moqMatch ? moqMatch[1] : "",
+          supplier: shop.trim(),
+        };
+      })
+      .filter(Boolean)
+      .slice(0, limit);
+"""
+
+
 class EgoClient:
-    def __init__(self, exe_path: str = "", min_interval: int = 45, timeout: int = 120):
+    def __init__(self, exe_path: str = "", min_interval: int = 45, timeout: int = 120,
+                 page_gap: int = 8):
         self.exe_path = self._find_exe(exe_path)
         self.min_interval = max(0, int(min_interval))
         self.timeout = max(30, int(timeout))
+        self.page_gap = max(3, int(page_gap))
         self._last_network_at = 0.0
 
     @staticmethod
@@ -66,7 +129,7 @@ class EgoClient:
             time.sleep(self.min_interval - elapsed)
         self._last_network_at = time.time()
 
-    def _run(self, script: str, output_path: Path) -> dict[str, Any]:
+    def _run(self, script: str, output_path: Path, timeout: int | None = None) -> dict[str, Any]:
         if not self.available:
             raise EgoError("未找到 ego-browser.exe，请先安装 Ego Lite 或在设置里填写路径")
         work = Path(tempfile.gettempdir()) / "opsboard_ego"
@@ -80,10 +143,10 @@ class EgoClient:
                 [self.exe_path, "nodejs", "-e",
                  f"await import('file:///{script_path.as_posix()}')"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=self.timeout,
+                timeout=timeout or self.timeout,
             )
         except subprocess.TimeoutExpired as exc:
-            raise EgoError(f"Ego 执行超时（{self.timeout}s）") from exc
+            raise EgoError(f"Ego 执行超时（{timeout or self.timeout}s）") from exc
 
         text = (proc.stdout or "") + "\n" + (proc.stderr or "")
         if "Please complete the onboarding process first" in text:
@@ -108,6 +171,7 @@ const page = (await task.pages())[0] ?? await task.newPage();
 """
 
     def search(self, keyword: str, limit: int = 50) -> dict[str, Any]:
+        """按关键词搜索（GBK 编码），单页。"""
         self.wait_interval()
         try:
             encoded = urllib.parse.quote(keyword.encode("gbk"))
@@ -131,43 +195,8 @@ const loginRequired = /login\\.1688\\.com|请登录|登录后|扫码登录/.test
 const blocked = /访问异常|异常流量|安全验证|滑块验证|验证码/.test(state.body);
 let cards = [];
 if (!loginRequired && !blocked) {
-  cards = await page.evaluate((limit) => {
-    const seen = new Set();
-    return [...document.querySelectorAll('a[href*="detail.1688.com/offer/"]')]
-      .filter((a) => a.offsetWidth > 100 && a.innerText.trim().length > 10)
-      .map((a) => {
-        const href = a.href.split("?")[0];
-        if (seen.has(href)) return null;
-        seen.add(href);
-        const q = (name) => a.querySelector(`[class*="${name}"]`);
-        const priceRow = q("priceRow");
-        const desc = priceRow?.querySelector('[class*="colDesc"]')?.innerText ?? "";
-        const sales = priceRow?.querySelector('[class*="colDescAfter"]')?.innerText ?? "";
-        const tags = q("tagRow")?.innerText ?? "";
-        const title = q("titleText")?.innerText ?? "";
-        const shop = q("shopRow")?.innerText ?? "";
-        const img = a.querySelector("img")?.src ?? "";
-        const priceMatch = desc.replace(/\\s+/g, "").match(/¥([\\d.]+)/);
-        const freightMatch = desc.replace(/\\s+/g, "").match(/运费([\\d.]+)元/);
-        const salesMatch = sales.replace(/\\s+/g, "").match(/([\\d.]+)(万)?\\+?件/);
-        const salesCount = salesMatch ? Math.round(parseFloat(salesMatch[1]) * (salesMatch[2] ? 10000 : 1)) : null;
-        const repurchaseMatch = tags.replace(/\\s+/g, "").match(/回头率(\\d+)%/);
-        return {
-          item_id: href.match(/offer\\/(\\d+)\\.html/)?.[1] ?? "",
-          title: title.trim(),
-          url: href,
-          image: img,
-          purchase_price: priceMatch ? parseFloat(priceMatch[1]) : null,
-          freight: freightMatch ? parseFloat(freightMatch[1]) : 0,
-          sales_text: sales.trim(),
-          sales_count: salesCount,
-          tags: tags.replace(/\\n+/g, " | ").trim(),
-          repurchase_rate: repurchaseMatch ? parseInt(repurchaseMatch[1], 10) / 100 : null,
-          supplier: shop.trim(),
-        };
-      })
-      .filter(Boolean)
-      .slice(0, limit);
+  cards = await page.evaluate(function (limit) {
+__BODY__
   }, __LIMIT__);
 }
 await fs.writeFile(__OUT__, JSON.stringify({ ok: !loginRequired && !blocked, login_required: loginRequired, blocked, state, cards }, null, 2), "utf8");
@@ -175,11 +204,115 @@ console.log(JSON.stringify({ ok: !loginRequired && !blocked, count: cards.length
 """
         script = (
             script.replace("__SPACE__", self._space_js())
+            .replace("__BODY__", _CARD_BODY)
             .replace("__URL__", json.dumps(url))
             .replace("__LIMIT__", str(max(1, min(int(limit), 60))))
             .replace("__OUT__", json.dumps(str(out)))
         )
         result = self._run(script, out)
+        if result.get("login_required"):
+            raise EgoError("1688 登录态失效，请在 Ego Lite 中重新登录")
+        if result.get("blocked"):
+            raise EgoError("1688 出现访问验证，已停止；请人工检查后再跑")
+        return result
+
+    def search_url(self, url: str, pages: int = 1, limit_per_page: int = 60,
+                   gap: int | None = None) -> dict[str, Any]:
+        """按用户给的类目/搜索链接顺序翻页采集，保留排序与分页参数。
+
+        返回 {ok, entry, pages:[{page,count,added}], cards, stop_reason, blocked, login_required}。
+        页面之间用 gap 秒冷却；命中验证/登录页立即停止并给出原因。
+        """
+        entry = parse_search_url(url)
+        if not entry.ok:
+            raise ValueError(describe(entry))
+        pages = max(1, min(int(pages), 20))
+        targets = [{"page": p, "url": page_url(url, p)}
+                   for p in range(entry.begin_page, entry.begin_page + pages)]
+
+        self.wait_interval()
+        out = Path(tempfile.gettempdir()) / "opsboard_ego" / "search_url.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        script = """
+const fs = await import("node:fs/promises");
+__SPACE__
+const targets = __TARGETS__;
+const pages = [];
+const cards = [];
+const seen = new Set();
+let stopReason = "page_limit";
+let blocked = false;
+let loginRequired = false;
+for (const target of targets) {
+  try {
+    await page.goto(target.url, { timeout: 60000 });
+  } catch (err) {
+    stopReason = "navigation_failed";
+    pages.push({ page: target.page, count: 0, added: 0, error: String(err).slice(0, 200) });
+    break;
+  }
+  await page.waitForLoadState("domcontentloaded");
+  await page.waitForTimeout(__WAIT__);
+  const state = await page.evaluate(() => ({
+    url: location.href,
+    title: document.title,
+    body: (document.body.innerText || "").slice(0, 6000),
+  }));
+  const login = /login\\.1688\\.com|请登录|登录后|扫码登录/.test(state.url + " " + state.body);
+  const block = /访问异常|异常流量|安全验证|滑块验证|验证码/.test(state.body);
+  if (login || block) {
+    loginRequired = loginRequired || login;
+    blocked = blocked || block;
+    stopReason = login ? "login_required" : "blocked";
+    pages.push({ page: target.page, count: 0, added: 0, url: state.url, title: state.title });
+    break;
+  }
+  const got = await page.evaluate(function (limit) {
+__BODY__
+  }, __LIMIT__);
+  let added = 0;
+  for (const card of got) {
+    if (card.item_id && !seen.has(card.item_id)) {
+      seen.add(card.item_id);
+      cards.push({ ...card, page: target.page });
+      added += 1;
+    }
+  }
+  pages.push({ page: target.page, count: got.length, added, url: state.url, title: state.title });
+  if (got.length === 0) {
+    stopReason = "empty_page";
+    break;
+  }
+  await page.waitForTimeout(__GAP__);
+}
+await fs.writeFile(__OUT__, JSON.stringify({
+  ok: !blocked && !loginRequired,
+  entry: __ENTRY__,
+  pages,
+  cards,
+  stop_reason: stopReason,
+  blocked,
+  login_required: loginRequired,
+}, null, 2), "utf8");
+console.log(JSON.stringify({ ok: !blocked && !loginRequired, cards: cards.length, pages: pages.length, stop: stopReason }));
+"""
+        script = (
+            script.replace("__SPACE__", self._space_js())
+            .replace("__BODY__", _CARD_BODY)
+            .replace("__TARGETS__", json.dumps(targets, ensure_ascii=False))
+            .replace("__ENTRY__", json.dumps({
+                "url": url,
+                "keywords": entry.keywords,
+                "sort": entry.sort_label,
+                "begin_page": entry.begin_page,
+            }, ensure_ascii=False))
+            .replace("__LIMIT__", str(max(1, min(int(limit_per_page), 60))))
+            .replace("__WAIT__", "4500")
+            .replace("__GAP__", str((gap if gap is not None else self.page_gap) * 1000))
+            .replace("__OUT__", json.dumps(str(out)))
+        )
+        timeout = max(self.timeout, 60 + len(targets) * 30)
+        result = self._run(script, out, timeout=timeout)
         if result.get("login_required"):
             raise EgoError("1688 登录态失效，请在 Ego Lite 中重新登录")
         if result.get("blocked"):
