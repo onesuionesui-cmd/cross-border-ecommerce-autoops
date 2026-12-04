@@ -35,6 +35,8 @@ def upsert_candidate(con: sqlite3.Connection, row: dict[str, Any]) -> None:
         "supplier", "shop_years", "supplier_rating", "quality_rate", "fulfillment_rate",
         "ship_48h_rate", "weight_kg", "moq", "sku_count", "score", "grade",
         "net_margin", "reasons", "missing", "collected_at",
+        "pack_qty", "landed_unit", "retail_unit", "break_even_unit", "net_rate",
+        "evidence", "action", "pack_weight_g", "price_max", "downstream_cny",
     ]
     values = []
     for key in fields:

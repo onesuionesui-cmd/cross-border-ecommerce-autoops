@@ -566,14 +566,15 @@ class OpsApp(tk.Tk):
         self.lbl_link = tk.Label(link_bar, text="", bg=C.BG, fg=C.MUTED, font=C.font(8))
         self.lbl_link.pack(side="right")
 
-        _, body = self._panel(parent, "1688 候选品（A 级进入试单，B 级观察，C 级淘汰）")
+        _, body = self._panel(parent, "1688 候选品（A 安排样品核实 · B 补字段再比价 · C 暂缓/放弃）")
         body.master.grid(row=3, column=0, sticky="nsew")
         self.tbl_sourcing = Table(body, [
-            ("grade", "评级", 52, "center"), ("score", "分数", 54, "e"),
-            ("title", "商品", 300, "w"), ("purchase_price", "到手价", 76, "e"),
-            ("freight", "运费", 64, "e"), ("sales_count", "销量", 82, "e"),
-            ("repurchase_rate", "回头率", 68, "e"), ("net_margin", "净利率", 68, "e"),
-            ("supplier", "供应商", 180, "w"), ("reasons", "淘汰/风险", 240, "w"),
+            ("grade", "评级", 48, "center"), ("score", "分数", 50, "e"),
+            ("title", "商品", 250, "w"),
+            ("pack_qty", "建议打包", 68, "center"), ("landed_unit", "到手/件", 72, "e"),
+            ("break_even_unit", "保本价", 68, "e"), ("net_margin", "净利率", 62, "e"),
+            ("sales_count", "销量", 72, "e"), ("evidence", "数据", 52, "center"),
+            ("action", "下一步", 128, "w"), ("reasons", "风险/缺口", 220, "w"),
         ], height=14)
         self.tbl_sourcing.pack(fill="both", expand=True)
         self.tbl_sourcing.tree.bind("<Double-1>", self._open_sourcing_url)
@@ -683,27 +684,36 @@ class OpsApp(tk.Tk):
             note = "；".join(reasons[:2])
             if not note and missing:
                 note = "待补：" + "、".join(missing[:3])
+            if note and missing:
+                note += "｜待补：" + "、".join(missing[:2])
             rep = r.get("repurchase_rate")
             sales_text = str(r.get("sales_text") or "")
             sales_view = fmt_int(float(r.get("sales_count") or 0))
             if "万" in sales_text:
                 sales_view = "≈" + sales_view        # 展示近似值，不写成精确销量
+            pack_qty = r.get("pack_qty")
+            landed = r.get("landed_unit")
+            break_even = r.get("break_even_unit")
+            evidence = {"complete": "完整", "partial": "部分", "insufficient": "不足"}
             view.append({
                 "item_id": r.get("item_id"),
                 "grade": r.get("grade") or "C",
                 "score": f"{float(r.get('score') or 0):.0f}",
                 "title": r.get("title") or "",
-                "purchase_price": fmt_money(float(r.get("purchase_price") or 0)),
-                "freight": fmt_money(float(r.get("freight") or 0)),
+                "pack_qty": f"{int(pack_qty)} 件" if pack_qty else "—",
+                "landed_unit": f"¥{float(landed):.2f}" if landed is not None else "—",
+                "break_even_unit": f"¥{float(break_even):.2f}" if break_even is not None else "—",
+                "net_margin": fmt_pct(float(r.get("net_rate")))
+                if r.get("net_rate") is not None else "—",
                 "sales_count": sales_view,
-                "repurchase_rate": fmt_pct(float(rep)) if rep is not None else "—",
-                "net_margin": fmt_pct(float(r.get("net_margin") or 0) / 100.0)
-                if r.get("net_margin") is not None else "—",
-                "supplier": r.get("supplier") or "",
+                "evidence": evidence.get(str(r.get("evidence") or ""), "—"),
+                "action": r.get("action") or "—",
                 "reasons": note or "—",
                 "_tag": "" if r.get("grade") == "A" else ("warn" if r.get("grade") == "B" else "risk"),
             })
         self.tbl_sourcing.set_rows(view, "", "item_id")
+        # 每次刷新回到顶部，否则新排序后视口会停在中间，看不到 A 级
+        self.tbl_sourcing.tree.yview_moveto(0)
         counts = {g: sum(1 for x in view if x["grade"] == g) for g in ("A", "B", "C")}
         self.lbl_sourcing.configure(
             text=f"共 {len(view)} 条 · A {counts['A']} / B {counts['B']} / C {counts['C']}"

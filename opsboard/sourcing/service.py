@@ -9,7 +9,8 @@ from typing import Any
 
 from opsboard.core import db
 from opsboard.sourcing import store
-from opsboard.sourcing.criteria import Candidate, UnitEconomics, evaluate
+from opsboard.sourcing.decision import CostModel, decide
+from opsboard.sourcing.detail_parser import parse_detail
 from opsboard.sourcing.ego_client import EgoClient, EgoError
 from opsboard.sourcing.url_source import describe, parse_search_url
 
@@ -21,6 +22,7 @@ CATEGORIES: dict[str, dict[str, Any]] = {
         "match": ("收纳", "折叠", "整理", "储物"),
         "target_markup": 8.0,
         "default_weight_kg": 0.3,
+        "retail_unit_cny": 20.0,
     },
     "宠物清洁": {
         "slug": "pet",
@@ -28,6 +30,7 @@ CATEGORIES: dict[str, dict[str, Any]] = {
         "match": ("宠物", "猫", "狗", "梳", "指甲", "去毛"),
         "target_markup": 4.0,
         "default_weight_kg": 0.1,
+        "retail_unit_cny": 12.0,
     },
     "化妆品": {
         "slug": "beauty",
@@ -36,6 +39,7 @@ CATEGORIES: dict[str, dict[str, Any]] = {
                   "乳液", "水乳", "卸妆", "防晒", "粉底", "睫毛", "美甲"),
         "target_markup": 4.0,
         "default_weight_kg": 0.1,
+        "retail_unit_cny": 8.0,
         # 化妆品属于受限/认证敏感类：不直接判死，改为风险项 + 合规提示，
         # 具体是否可上架由人工核对成分、备案与 EAC 认证后决定。
         "allow_restricted": True,
@@ -139,127 +143,116 @@ class SourcingService:
         fx = _f(con, "sourcing.fx_cny_rub", 12.35)
         cat_cfg = category_config(category)
         slug = str(cat_cfg.get("slug", "custom"))
-        markup = _f(con, f"sourcing.target_markup_{slug}", float(cat_cfg.get("target_markup", 4.0)))
-        intl_per_kg = _f(con, "sourcing.intl_rub_per_kg", 800)
-        intl_fixed = _f(con, "sourcing.intl_fixed_rub", 150)
-        default_weight = _f(con, f"sourcing.default_weight_{slug}",
-                            float(cat_cfg.get("default_weight_kg", 0.2)))
-        commission = _f(con, "finance.commission", 0.15)
-        return_rate = _f(con, "sourcing.return_rate", 0.02)
-        ad_rate = _f(con, "sourcing.ad_rate", 0.05)
-        tax_rate = _f(con, "sourcing.tax_rate", 0.0)
-        fixed_fee = _f(con, "sourcing.fixed_fee", 0.0)
-        target_margin = _f(con, "sourcing.target_margin", 0.18)
-        low_price = _f(con, "sourcing.low_price_warn_cny", 0.5)
 
-        price_cny = _num(detail.get("price_min"), 0.0)
+        parsed = parse_detail(str(detail.get("body") or ""))
+
+        price_cny = parsed["price_min"] or _num(detail.get("price_min"), 0.0)
         if price_cny <= 0:
             price_cny = _num(card.get("purchase_price"), 0.0)
         if price_cny <= 0:
             raise ValueError("采购价无效")
-        freight_cny = _num(card.get("freight"), 0.0)
-        purchase_rub = round((price_cny + freight_cny) * fx, 2)
-        target_price = round(max(purchase_rub * markup, purchase_rub + 1), 2)
+        freight_cny = parsed["freight_cny"] or _num(card.get("freight"), 0.0)
+        weight_kg = parsed["weight_kg"] or _num(detail.get("weight_kg"), 0.0) or None
 
-        actual_weight = _num(detail.get("weight_kg"), 0.0) or _num(card.get("weight_kg"), 0.0)
-        weight = actual_weight or default_weight
-        intl = round(intl_fixed + weight * intl_per_kg, 2)
-
-        moq = str(detail.get("moq") or card.get("moq") or "")
-        tags = str(card.get("tags") or "")
-        if "不支持一件代发" in str(detail.get("body_excerpt") or ""):
-            one_piece: bool | None = False
-        elif ("1" in moq and "起批" in moq) or ("一件代发" in tags) or ("代发" in tags):
-            one_piece = True
-        else:
-            one_piece = None
-        free_shipping = "包邮" in tags
-        ship48_rate = _pct(detail.get("ship_48h_rate"))
-        if ship48_rate is None and "48小时" in tags:
-            ship48_rate = 0.95
-        ship_48h = None if ship48_rate is None else ship48_rate >= 0.95
+        moq = str(parsed["moq"] or card.get("moq") or "")
         title = str(card.get("title") or detail.get("title") or "")
+        tags = str(card.get("tags") or "")
 
         risk_flags: list[str] = []
         hit_restricted = any(word in title for word in RESTRICTED_WORDS)
-        if hit_restricted and cat_cfg.get("allow_restricted"):
+        restricted = bool(hit_restricted and not cat_cfg.get("allow_restricted"))
+        if hit_restricted:
             risk_flags.append(str(cat_cfg.get("compliance", "受限品：需人工核对资质")))
-            restricted = False
-        else:
-            restricted = hit_restricted
-        if 0 < price_cny < low_price:
-            risk_flags.append(f"采购价 {price_cny} 元偏低，需核对计价单位（片/件/盒）")
 
-        repurchase = detail.get("repurchase_rate") or card.get("repurchase_rate")
-        if repurchase is not None and float(repurchase) > 1:
-            repurchase = round(float(repurchase) / 100.0, 4)
+        repurchase = parsed["repurchase_rate"]
+        if repurchase is None:
+            repurchase = detail.get("repurchase_rate") or card.get("repurchase_rate")
+        pickup = parsed["pickup_48h_rate"]
+        if pickup is None:
+            pickup = detail.get("ship_48h_rate")
+        quality = parsed["quality_rate"]
+        if quality is None:
+            quality = detail.get("quality_rate")
 
-        candidate = Candidate(
-            item_id=str(card.get("item_id") or detail.get("item_id") or ""),
-            title=title,
-            category=category,
-            purchase_price=purchase_rub,
-            target_price=target_price,
-            one_piece_dropship=one_piece,
-            free_shipping=free_shipping,
-            monthly_sales=card.get("sales_count"),
-            supplier_rating=None,
-            response_rate=None,
-            repurchase_rate=repurchase,
-            ship_48h=ship_48h,
-            stock=None,
-            weight_kg=actual_weight or None,
-            longest_side_cm=None,
-            sku_count=detail.get("sku_count"),
-            brand_or_ip=False,
-            restricted=restricted,
-            risk_flags=tuple(risk_flags),
-            quality_rate=_pct(detail.get("quality_rate")),
-            fulfillment_rate=_pct(detail.get("fulfillment_rate")),
-            ship_48h_rate=ship48_rate,
-            shop_years=detail.get("shop_years"),
-            review_score=detail.get("review_score"),
-            review_count=None,
+        fields: dict[str, Any] = {
+            "item_id": str(card.get("item_id") or detail.get("item_id") or ""),
+            "title": title,
+            "price_min": price_cny,
+            "price_max": parsed["price_max"],
+            "weight_kg": weight_kg,
+            "moq": moq,
+            "freight_cny": freight_cny,
+            "quality_rate": quality,
+            "pickup_48h_rate": pickup,
+            "repurchase_rate": repurchase,
+            "shop_years": parsed["shop_years"] or detail.get("shop_years"),
+            "sku_count": parsed["sku_count"] or detail.get("sku_count"),
+            "stock_max": parsed["stock_max"],
+            "sales_count": card.get("sales_count"),
+            "pack_weight_g": parsed["pack_weight_g"],
+            "downstream_price_cny": parsed["downstream_price_cny"],
+            "goods_repurchase_pct": parsed["goods_repurchase_pct"],
+            "special_cosmetics_no": parsed["special_cosmetics_no"],
+            "brand_or_ip": False,
+            "restricted": restricted,
+        }
+
+        cost = CostModel(
+            fx_cny_rub=fx,
+            intl_fixed_rub=_f(con, "sourcing.intl_fixed_rub", 150),
+            intl_per_kg_rub=_f(con, "sourcing.intl_rub_per_kg", 800),
+            domestic_freight_cny=_f(con, "sourcing.domestic_freight_cny", 2.5),
+            commission_rate=_f(con, "finance.commission", 0.15),
+            ad_rate=_f(con, "sourcing.ad_rate", 0.05),
+            return_rate=_f(con, "sourcing.return_rate", 0.02),
+            target_margin=_f(con, "sourcing.target_margin", 0.18),
+            max_parcel_kg=_f(con, "sourcing.max_parcel_kg", 2.0),
+            default_retail_unit_cny=_f(
+                con, f"sourcing.retail_unit_{slug}",
+                float(cat_cfg.get("retail_unit_cny", 10.0)),
+            ),
         )
-        economics = UnitEconomics(
-            domestic_shipping=0.0,
-            international_shipping=intl,
-            commission_rate=commission,
-            tax_rate=tax_rate,
-            return_rate=return_rate,
-            ad_rate=ad_rate,
-            fixed_fee=fixed_fee,
-            target_margin=target_margin,
-        )
-        result = evaluate(candidate, economics)
+        verdict = decide(fields, cost)
+        plan = verdict.plan
+
         return {
-            "item_id": candidate.item_id,
+            "item_id": fields["item_id"],
             "run_id": run_id,
             "category": category,
             "keyword": keyword,
-            "title": candidate.title,
-            "url": card.get("url") or f"https://detail.1688.com/offer/{candidate.item_id}.html",
+            "title": title,
+            "url": card.get("url") or f"https://detail.1688.com/offer/{fields['item_id']}.html",
             "image": card.get("image"),
-            "purchase_price": candidate.purchase_price,
+            "purchase_price": round((price_cny + freight_cny) * fx, 2),
             "freight": round(freight_cny * fx, 2),
-            "sales_count": candidate.monthly_sales,
+            "sales_count": card.get("sales_count"),
             "sales_text": card.get("sales_text"),
-            "repurchase_rate": candidate.repurchase_rate,
+            "repurchase_rate": repurchase,
             "supplier": card.get("supplier") or detail.get("shop_name"),
-            "shop_years": candidate.shop_years,
-            "supplier_rating": candidate.supplier_rating,
-            "quality_rate": candidate.quality_rate,
-            "fulfillment_rate": candidate.fulfillment_rate,
-            "ship_48h_rate": candidate.ship_48h_rate,
-            "weight_kg": candidate.weight_kg,
+            "shop_years": fields["shop_years"],
+            "supplier_rating": None,
+            "quality_rate": quality,
+            "fulfillment_rate": parsed["fulfillment_rate"],
+            "ship_48h_rate": pickup,
+            "weight_kg": weight_kg,
             "moq": moq,
-            "sku_count": candidate.sku_count,
-            "score": result.total,
-            "grade": result.grade,
-            "net_margin": round(result.net_margin / candidate.target_price * 100, 2),
-            "reasons": json.dumps(result.reasons, ensure_ascii=False),
-            "missing": json.dumps(result.missing, ensure_ascii=False),
+            "sku_count": fields["sku_count"],
+            "score": verdict.score,
+            "grade": verdict.grade,
+            "net_margin": round(plan.net_rate * 100, 2) if plan else None,
+            "reasons": json.dumps(verdict.reasons, ensure_ascii=False),
+            "missing": json.dumps(verdict.evidence_missing, ensure_ascii=False),
             "collected_at": store.now_iso(),
+            "pack_qty": plan.pack_qty if plan else None,
+            "landed_unit": plan.landed_unit_cny if plan else None,
+            "retail_unit": plan.retail_unit_cny if plan else cost.default_retail_unit_cny,
+            "break_even_unit": plan.break_even_unit_cny if plan else None,
+            "net_rate": plan.net_rate if plan else None,
+            "evidence": verdict.evidence,
+            "action": verdict.action,
+            "pack_weight_g": fields["pack_weight_g"],
+            "price_max": parsed["price_max"],
+            "downstream_cny": parsed["downstream_price_cny"],
         }
 
     def _run_cards(self, con: sqlite3.Connection, client: EgoClient, category: str, keyword: str,

@@ -361,6 +361,7 @@ const data = await page.evaluate(() => {
     ship_48h_rate: num(grab(/48h揽收率 [|]? ?([\\d.]+)%/)),
     ship_24h_rate: num(grab(/24h揽收率 [|]? ?([\\d.]+)%/)),
     sku_count: [...raw.matchAll(/库存(\\d+)个/g)].length,
+    body: raw.slice(0, 9000),
     body_excerpt: flat.slice(0, 1500),
   };
 });

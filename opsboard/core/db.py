@@ -143,7 +143,17 @@ CREATE TABLE IF NOT EXISTS sourcing_candidates (
     net_margin    REAL,
     reasons       TEXT,
     missing       TEXT,
-    collected_at  TEXT NOT NULL
+    collected_at  TEXT NOT NULL,
+    pack_qty        INTEGER,
+    landed_unit     REAL,
+    retail_unit     REAL,
+    break_even_unit REAL,
+    net_rate        REAL,
+    evidence        TEXT,
+    action          TEXT,
+    pack_weight_g   REAL,
+    price_max       REAL,
+    downstream_cny  REAL
 );
 
 CREATE INDEX IF NOT EXISTS idx_orders_sku ON orders(sku);
@@ -200,6 +210,12 @@ DEFAULT_SETTINGS = {
     "sourcing.tax_rate": "0.0",
     "sourcing.fixed_fee": "0.0",
     "sourcing.target_margin": "0.18",
+    "sourcing.max_parcel_kg": "2.0",
+    "sourcing.retail_unit_beauty": "8.0",
+    "sourcing.retail_unit_home": "20.0",
+    "sourcing.retail_unit_pet": "12.0",
+    "sourcing.retail_unit_custom": "10.0",
+    "sourcing.domestic_freight_cny": "2.5",
     "alert.enabled": "0",
     "alert.webhook": "",
     "alert.min_interval": "900",
@@ -263,6 +279,15 @@ def init_db(seed: bool = True, reset: bool = False) -> None:
                       ("stop_reason", "TEXT")):
         if name not in run_cols:
             con.execute(f"ALTER TABLE sourcing_runs ADD COLUMN {name} {ddl}")
+    # 候选表补“销售单元 / 到手成本 / 保本价 / 证据等级”（决策流水线）
+    cand_cols = [row[1] for row in con.execute("PRAGMA table_info(sourcing_candidates)")]
+    for name, ddl in (("pack_qty", "INTEGER"), ("landed_unit", "REAL"),
+                      ("retail_unit", "REAL"), ("break_even_unit", "REAL"),
+                      ("net_rate", "REAL"), ("evidence", "TEXT"), ("action", "TEXT"),
+                      ("pack_weight_g", "REAL"), ("price_max", "REAL"),
+                      ("downstream_cny", "REAL")):
+        if name not in cand_cols:
+            con.execute(f"ALTER TABLE sourcing_candidates ADD COLUMN {name} {ddl}")
     for key, value in DEFAULT_SETTINGS.items():
         con.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (key, value))
     if reset:
